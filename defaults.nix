@@ -1,8 +1,13 @@
 { lib, ... }:
 let
-  importTree = import ./lib/import-tree.nix { inherit lib; };
-  fontPresets = lib.mapAttrs (_name: file: import file) (importTree.entries ./fonts);
-  selectedFontPreset = fontPresets."jetbrains";
+  fontCatalog = import ./fonts { inherit lib; };
+
+  selectedFonts = {
+    ui = fontCatalog.jetbrains.variants.standard;
+    monospace = fontCatalog.jetbrains.variants.nerdMono;
+    terminal = fontCatalog.jetbrains.variants.nerdMono;
+    inherit (fontCatalog.fallbacks.variants) emoji symbols;
+  };
 
   # Reuse the common option fragments across multiple font role submodules.
   # This keeps the schema consistent without repeating the same mkOption blocks.
@@ -24,12 +29,15 @@ let
   };
 
   packageAttrPathOption = {
-    # Font presets stay as pure data, so package lookup is deferred until the
+    # The catalog stays as pure data, so package lookup is deferred until the
     # host-side fonts feature resolves these nixpkgs attr paths.
     packageAttrPath = lib.mkOption {
       type = lib.types.nullOr (lib.types.listOf lib.types.str);
       default = null;
-      example = [ "nerd-fonts" "jetbrains-mono" ];
+      example = [
+        "nerd-fonts"
+        "jetbrains-mono"
+      ];
       description = "Path inside nixpkgs for the package that provides this font.";
     };
   };
@@ -43,14 +51,46 @@ let
     };
   };
 
-  fontRoleType = lib.types.submodule {
-    # Generic font role used by regular UI-facing text consumers and terminal
-    # fonts. Most roles ignore `postscriptName`, but terminal fonts can opt in.
-    options = {
-      inherit (familyOption) family;
-      inherit (sizeOption) size;
-      inherit (packageAttrPathOption) packageAttrPath;
-      inherit (postscriptNameOption) postscriptName;
+  fontRoleOptions =
+    familyOption
+    // sizeOption
+    // packageAttrPathOption
+    // postscriptNameOption
+    // {
+      features = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [
+          "+ss01"
+          "+ss03"
+        ];
+        description = "OpenType features in HarfBuzz syntax.";
+      };
+    };
+
+  terminalStyleOption = lib.mkOption {
+    type = lib.types.nullOr lib.types.str;
+    default = null;
+    example = "Medium Italic";
+    description = "Exact font style name for this Kitty face. Defaults to Kitty's automatic selection.";
+  };
+
+  fontRoleType = lib.types.submodule { options = fontRoleOptions; };
+
+  terminalFontRoleType = lib.types.submodule {
+    options = fontRoleOptions // {
+      styles = lib.mkOption {
+        type = lib.types.submodule {
+          options = {
+            regular = terminalStyleOption;
+            bold = terminalStyleOption;
+            italic = terminalStyleOption;
+            boldItalic = terminalStyleOption;
+          };
+        };
+        default = { };
+        description = "Font styles to use for Kitty's four text faces.";
+      };
     };
   };
 
@@ -128,31 +168,31 @@ in
   options.preferences.defaults.fonts = {
     ui = lib.mkOption {
       type = fontRoleType;
-      default = selectedFontPreset.ui;
+      default = selectedFonts.ui;
       description = "Default UI font for toolkit and desktop-facing applications.";
     };
 
     monospace = lib.mkOption {
       type = fontRoleType;
-      default = selectedFontPreset.monospace;
+      default = selectedFonts.monospace;
       description = "Default fixed-width font for terminal-oriented applications.";
     };
 
     terminal = lib.mkOption {
-      type = fontRoleType;
-      default = selectedFontPreset.terminal;
+      type = terminalFontRoleType;
+      default = selectedFonts.terminal;
       description = "Terminal emulator font configuration.";
     };
 
     emoji = lib.mkOption {
       type = familyOnlyFontRoleType;
-      default = selectedFontPreset.emoji;
+      default = selectedFonts.emoji;
       description = "Emoji fallback font.";
     };
 
     symbols = lib.mkOption {
       type = familyOnlyFontRoleType;
-      default = selectedFontPreset.symbols;
+      default = selectedFonts.symbols;
       description = "Symbol fallback font for Nerd Font glyphs and icon-heavy prompts.";
     };
   };

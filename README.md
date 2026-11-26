@@ -85,6 +85,31 @@ Neovim, Helix, or other terminal-environment changes, open a fresh Kitty OS
 window with `Mod+T`. Existing processes keep using the generation they started
 with. Kernel, initrd, and driver changes may still need a reboot.
 
+## Fonts
+
+The files in `fonts/` define font variants, face names, and OpenType feature sets.
+`selectedFonts` in `defaults.nix` picks the default font for each role. NixOS
+installs the packages for those selections. Other modules can read variants
+through `self.fontCatalog` and add packages they need to `fonts.packages`.
+
+For example, assign this expression to `selectedFonts.terminal` to use Intel One
+Mono Medium in Kitty with the math forms of `<=` and `>=` and the `www` ligature.
+The font variant's default feature list enables all three Intel ligature sets.
+
+```nix
+terminal =
+  let
+    intel = fontCatalog.intel-one-mono;
+  in
+  intel.variants.standard // {
+    styles = {
+      regular = intel.styles.medium.upright;
+      italic = intel.styles.medium.italic;
+    };
+    features = intel.featureSets.operators ++ intel.featureSets.www;
+  };
+```
+
 ## Fresh Install
 We'll use the `legion` host as an example.
 

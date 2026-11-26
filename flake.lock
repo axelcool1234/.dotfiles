@@ -220,7 +220,7 @@
     "lean-repeat-issue": {
       "flake": false,
       "locked": {
-        "narHash": "sha256-R4wCJfRACrr57fNwwuHDjyy3Qqqlm6pthvhPjyrSjW4=",
+        "narHash": "sha256-7ai4eEQ2lnAVDHJQWJ/JlqLIFW0y3R4dDHTToV9Pguw=",
         "type": "file",
         "url": "https://api.github.com/repos/leanprover/lean4/issues/14704"
       },
@@ -232,7 +232,7 @@
     "lean-rpc-cancellation-issue": {
       "flake": false,
       "locked": {
-        "narHash": "sha256-SPREk3h0GizjKBippRuZ8q5Sdbu173xQKeASprzWBAo=",
+        "narHash": "sha256-3G9vngoqH7PZLFPhjS3XmcUW3io81qB4MutsvEmW1Ak=",
         "type": "file",
         "url": "https://api.github.com/repos/Julian/lean.nvim/issues/492"
       },
