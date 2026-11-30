@@ -44,12 +44,12 @@ local function normalize_find_char(char)
 end
 
 local function grapheme_at_pos(buffer, pos)
-  if position.is_newline_pos(buffer, pos) then
+  local line = buffer_line(buffer, pos[1])
+  local grapheme = position.grapheme_at(line, pos[2])
+  if not grapheme and position.is_newline_pos(buffer, pos) then
     return "\n"
   end
-
-  local line = buffer_line(buffer, pos[1])
-  return position.grapheme_at(line, pos[2])
+  return grapheme
 end
 
 local function step_pos(buffer, pos, forward)
@@ -119,18 +119,18 @@ local function find_char_target(buffer, start_pos, char, opts)
   return pos
 end
 
-local function character_type(char)
+local function character_type(char, long)
   if char == "\n" then
     return character_types.EndOfLine
   end
 
-  -- charclass() handles Unicode scripts, whitespace, and punctuation while
-  -- keeping emoji separate. Classes above 3 are script-specific word classes.
+  -- Classes above 3 are script-specific word classes. Class 3 includes
+  -- emoji and symbols such as ✝, which can form their own runs.
   local class = vim.fn.charclass(char)
   if class == 0 then
     return character_types.WhiteSpace
   end
-  if class == 2 or class > 3 then
+  if class == 2 or class > 3 or (long and class == 1) then
     return character_types.Word
   end
   if class == 1 then
@@ -139,215 +139,69 @@ local function character_type(char)
   return character_types.Unknown
 end
 
-local function current_char(current_pos, line_content)
-  return position.grapheme_at(line_content, current_pos[2]) or "\n"
-end
-
-local function next_char(current_pos, line_content)
-  if current_pos[2] < position.grapheme_count(line_content) then
-    return position.grapheme_at(line_content, current_pos[2] + 1)
-  end
-  return "\n"
-end
-
-local function prev_char(current_pos, line_content)
-  if current_pos[2] > 1 then
-    return position.grapheme_at(line_content, current_pos[2] - 1)
-  end
-  return "\n"
-end
-
 local function word_motion_bounds(buffer, target, count, start_pos)
-  local is_prev = target == "prev_word_start" or target == "prev_long_word_start"
-  local line = start_pos[1]
-  local line_content = buffer_line(buffer, line)
-  local current_pos = { start_pos[1], start_pos[2] }
-  local range_start = { current_pos[1], current_pos[2] }
-  local range_end = { current_pos[1], current_pos[2] }
-  local final_range_start = { current_pos[1], current_pos[2] }
-  local final_range_end = { current_pos[1], current_pos[2] }
-  local last_line = vim.api.nvim_buf_line_count(buffer)
+  local backward = target == "prev_word_start" or target == "prev_long_word_start"
+  local next_start = target == "next_word_start" or target == "next_long_word_start"
+  local long = target:find("_long_", 1, true) ~= nil
+  local step = backward and position.prev_pos or position.next_pos
 
-  for _ = 1, count do
-    local iteration_start = { current_pos[1], current_pos[2] }
-    line = current_pos[1]
-    line_content = buffer_line(buffer, line)
-    range_start = { current_pos[1], current_pos[2] }
-    range_end = { current_pos[1], current_pos[2] }
-    local moved_from_original = false
+  local function type_at(pos)
+    local char = grapheme_at_pos(buffer, pos)
+    return char and character_type(char, long)
+  end
 
-    if is_prev then
-      while true do
-        local current_type = character_type(current_char(current_pos, line_content))
-        local prev_type = character_type(prev_char(current_pos, line_content))
-
-        if range_start[2] ~= current_pos[2] then
-          if prev_type == character_types.EndOfLine then
-            break
-          end
-
-          if target == "prev_word_start" then
-            if (current_type == character_types.Word and prev_type ~= character_types.Word) or (current_type == character_types.Punctuation and prev_type ~= character_types.Punctuation) then
-              break
-            end
-          end
-
-          if target == "prev_long_word_start" then
-            if (current_type == character_types.Word and prev_type == character_types.WhiteSpace) or (current_type == character_types.Punctuation and prev_type == character_types.WhiteSpace) then
-              break
-            end
-          end
-        else
-          if current_type == character_types.EndOfLine or prev_type == character_types.EndOfLine or current_type == character_types.Unknown then
-            if moved_from_original and current_type ~= character_types.Unknown and current_type ~= character_types.EndOfLine then
-              break
-            end
-
-            local previous_pos = position.prev_pos(buffer, current_pos)
-            if pos_equal(previous_pos, current_pos) then
-              break
-            end
-
-            current_pos = previous_pos
-            line_content = buffer_line(buffer, current_pos[1])
-            range_start = { current_pos[1], current_pos[2] }
-            range_end = { current_pos[1], current_pos[2] }
-            moved_from_original = true
-            goto continue_prev
-          end
-
-          if moved_from_original then
-            if prev_type == character_types.EndOfLine then
-              break
-            end
-
-            if (current_type == character_types.Punctuation and prev_type ~= character_types.Punctuation) or (current_type == character_types.Word and prev_type ~= character_types.Word) then
-              break
-            end
-          else
-            if (current_type == character_types.Punctuation and prev_type ~= character_types.Punctuation) or (current_type == character_types.Word and prev_type ~= character_types.Word) then
-              range_start[2] = range_start[2] - 1
-              moved_from_original = true
-            end
-          end
-        end
-
-        current_pos[2] = current_pos[2] - 1
-        if current_pos[2] <= 1 then
-          break
-        end
-
-        ::continue_prev::
-      end
-    else
-      while true do
-        local current_type = character_type(current_char(current_pos, line_content))
-        local next_type = character_type(next_char(current_pos, line_content))
-
-        if range_start[2] ~= current_pos[2] then
-          if next_type == character_types.EndOfLine then
-            break
-          end
-
-          if target == "next_word_start" then
-            if (current_type == character_types.WhiteSpace and next_type ~= character_types.WhiteSpace) or (current_type == character_types.Punctuation and next_type == character_types.Word) or (current_type ~= character_types.Punctuation and next_type == character_types.Punctuation) then
-              break
-            end
-          end
-
-          if target == "next_long_word_start" then
-            if current_type == character_types.WhiteSpace and next_type ~= character_types.WhiteSpace then
-              break
-            end
-          end
-
-          if target == "next_word_end" then
-            if (current_type == character_types.Word and next_type ~= character_types.Word) or (current_type ~= character_types.Punctuation and next_type == character_types.Punctuation) or (current_type == character_types.Punctuation and next_type ~= character_types.Punctuation) then
-              break
-            end
-          end
-
-          if target == "next_long_word_end" then
-            if current_type ~= character_types.WhiteSpace and next_type == character_types.WhiteSpace then
-              break
-            end
-          end
-        else
-          if current_type == character_types.EndOfLine or next_type == character_types.EndOfLine or current_type == character_types.Unknown then
-            if moved_from_original and current_type ~= character_types.Unknown and current_type ~= character_types.EndOfLine then
-              break
-            end
-            if current_pos[1] == last_line then
-              break
-            end
-
-            current_pos[1] = current_pos[1] + 1
-            current_pos[2] = 1
-            range_start = { current_pos[1], current_pos[2] }
-            range_end = { current_pos[1], current_pos[2] }
-            line_content = buffer_line(buffer, current_pos[1])
-            moved_from_original = true
-            goto continue_next
-          end
-
-          if moved_from_original then
-            if next_type == character_types.EndOfLine then
-              break
-            end
-
-            if target == "next_word_start" then
-              if (current_type ~= character_types.Punctuation and next_type == character_types.Punctuation) or (current_type == character_types.Punctuation and next_type == character_types.Word) then
-                break
-              end
-            end
-
-            if target == "next_word_end" then
-              if (current_type == character_types.Word and next_type ~= character_types.Word) or (current_type == character_types.Punctuation and next_type ~= character_types.Punctuation) then
-                break
-              end
-            end
-          else
-            if target == "next_word_start" then
-              if (current_type ~= character_types.Punctuation and next_type == character_types.Punctuation) or (current_type == character_types.Punctuation and next_type == character_types.Word) or (current_type == character_types.WhiteSpace and next_type == character_types.Word) then
-                range_start[2] = range_start[2] + 1
-                moved_from_original = true
-              end
-            end
-
-            if target == "next_long_word_start" then
-              if current_type == character_types.WhiteSpace and next_type ~= character_types.WhiteSpace then
-                range_start[2] = range_start[2] + 1
-                moved_from_original = true
-              end
-            end
-
-            if target == "next_word_end" or target == "next_long_word_end" then
-              if (current_type == character_types.Word and next_type ~= character_types.Word) or (current_type == character_types.Punctuation and next_type ~= character_types.Punctuation) then
-                range_start[2] = range_start[2] + 1
-                moved_from_original = true
-              end
-            end
-          end
-        end
-
-        current_pos[2] = current_pos[2] + 1
-        if current_pos[2] > position.grapheme_count(line_content) then
-          break
-        end
-
-        ::continue_next::
-      end
+  local function next_character(pos)
+    local next_pos = step(buffer, pos)
+    if not pos_equal(next_pos, pos) then
+      return next_pos, type_at(next_pos)
     end
+  end
 
-    range_end = { current_pos[1], current_pos[2] }
-    if pos_equal(iteration_start, current_pos) then
+  local function reached_boundary(current_type, next_type)
+    if current_type == next_type then
+      return false
+    end
+    if next_type == character_types.EndOfLine then
+      return true
+    end
+    if next_start then
+      return next_type ~= character_types.WhiteSpace
+    end
+    return current_type ~= character_types.WhiteSpace
+  end
+
+  local current = start_pos
+  local current_type = type_at(current)
+  local anchor
+  for _ = 1, count do
+    local next_pos, next_type = next_character(current)
+    if not next_type then
       break
     end
-    final_range_start = range_start
-    final_range_end = range_end
+
+    anchor = current
+    -- Skip line breaks directly adjacent to the starting cursor.
+    while next_type == character_types.EndOfLine do
+      current, current_type = next_pos, next_type
+      next_pos, next_type = next_character(current)
+    end
+    if not next_type then
+      local edge = next_pos or current
+      return edge, edge
+    end
+
+    -- A block cursor already at a boundary starts the selection on the next cell.
+    if not current_type or current_type == character_types.EndOfLine or reached_boundary(current_type, next_type) then
+      anchor = next_pos
+    end
+
+    repeat
+      current, current_type = next_pos, next_type
+      next_pos, next_type = next_character(current)
+    until not next_type or reached_boundary(current_type, next_type)
   end
 
-  return final_range_start, final_range_end
+  return anchor, current
 end
 
 function M.new(opts)
@@ -395,11 +249,6 @@ function M.new(opts)
     end
 
     return nil
-  end
-
-  local function word_motion_entry(buffer, start_pos, target, count)
-    local anchor_pos, cursor_pos = word_motion_bounds(buffer, target, count, start_pos)
-    return span_from_cells(anchor_pos, cursor_pos)
   end
 
   local function apply_row_jump(target_row)
@@ -517,25 +366,16 @@ function M.new(opts)
   function motion.apply_word(target, count_override)
     local buffer = vim.api.nvim_get_current_buf()
     local count = count_override or vim.v.count1
-    local entries = {}
-    local source_selection = state.current_selection()
-    local source_entries = source_selection.ranges
-
-    local function append_entry(source_entry)
-      local entry = word_motion_entry(buffer, source_entry:cursor(), target, count)
-      if state.extend_mode_active() then
-        local anchor = source_entry:anchor_cell()
-        table.insert(entries, span_from_cells(anchor, entry:cursor()))
-      else
-        table.insert(entries, entry)
+    local extend = state.extend_mode_active()
+    local selection = state.current_selection():transform(function(source)
+      local anchor, cursor = word_motion_bounds(buffer, target, count, source:cursor())
+      if not anchor then
+        return source
       end
-    end
+      return span_from_cells(extend and source:anchor_cell() or anchor, cursor)
+    end)
 
-    for _, entry in ipairs(source_entries) do
-      append_entry(entry)
-    end
-
-    publish_ranges(source_selection, entries)
+    state.set_preview_selection(selection)
     if not state.extend_mode_active() then
       state.exit_extend_mode()
     end

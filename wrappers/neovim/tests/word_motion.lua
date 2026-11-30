@@ -165,6 +165,29 @@ do
 end
 
 do
+  reset({ "⊢ x✝ :: l✝ ++ [x✝] = (x✝ :: l✝ ++ [x✝]).reverse", "next line" })
+  local segments = {
+    "⊢ ", "x", "✝ ", ":: ", "l", "✝ ", "++ ", "[", "x", "✝", "] ", "= ",
+    "(", "x", "✝ ", ":: ", "l", "✝ ", "++ ", "[", "x", "✝", "]).", "reverse",
+  }
+  local column = 0
+  for index, segment in ipairs(segments) do
+    helix.apply_word_motion("next_word_start")
+    column = column + vim.fn.strchars(segment, true)
+    local label = ("w press %d on a Lean goal"):format(index)
+    assert_equal(selection_texts(), { segment }, label .. " should select the next segment")
+    assert_equal(helix.primary_range():cursor(), { 1, column }, label .. " should stay on the goal line")
+  end
+  helix.apply_word_motion("next_word_start")
+  assert_equal(selection_texts(), { "next " }, "w should move to the next line after the goal")
+
+  reset({ "aé✝z" })
+  helix.apply_word_motion("next_word_start", 2)
+  assert_equal(selection_texts(), { "✝" }, "counted w should advance over a combining sequence and a symbol")
+  assert_equal(helix.primary_range():cursor(), { 1, 3 }, "w should count the combining sequence as one cell")
+end
+
+do
   reset({ "one two", "three four" })
   helix.select_whole_buffer()
   helix.select_regex_matches("^o|^t")
