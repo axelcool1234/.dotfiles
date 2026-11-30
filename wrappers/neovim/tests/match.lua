@@ -416,6 +416,26 @@ local cases = {
     end,
   },
   {
+    name = "word textobjects distinguish Unicode letters, symbols, and whitespace",
+    run = function()
+      reset_case({ "[x✝]" }, "text", 1, 2)
+      run_keys("miw")
+      assert_equal(selection_texts(), { "✝" }, "miw should separate the cross from the closing bracket")
+
+      reset_case({ "[x✝]" }, "text", 1, 2)
+      run_keys("miW")
+      assert_equal(selection_texts(), { "[x✝]" }, "miW should group adjacent non-whitespace characters")
+
+      reset_case({ "(日本語)" }, "text", 1, #"(日")
+      run_keys("miw")
+      assert_equal(selection_texts(), { "日本語" }, "miw should separate Unicode letters from punctuation")
+
+      reset_case({ "日本語 次" }, "text", 1, #"日")
+      run_keys("maw")
+      assert_equal(selection_texts(), { "日本語 " }, "maw should include a trailing narrow no-break space")
+    end,
+  },
+  {
     name = "map advances to next paragraph when repeated",
     run = function()
       reset_case({ "first", "", "second", "", "third", "" }, "text", 1, 0)

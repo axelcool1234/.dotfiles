@@ -2,16 +2,9 @@ local state_module = require("axelcool1234.helix.state")
 local position = require("axelcool1234.helix.position")
 local range_module = require("axelcool1234.helix.range")
 local selection_module = require("axelcool1234.helix.selection")
+local word = require("axelcool1234.helix.word")
 
 local M = {}
-
-local character_types = {
-  WhiteSpace = 1,
-  Word = 2,
-  Punctuation = 3,
-  EndOfLine = 4,
-  Unknown = 5,
-}
 
 local function buffer_line(buffer, row)
   return position.line_text(buffer, row)
@@ -119,26 +112,6 @@ local function find_char_target(buffer, start_pos, char, opts)
   return pos
 end
 
-local function character_type(char, long)
-  if char == "\n" then
-    return character_types.EndOfLine
-  end
-
-  -- Classes above 3 are script-specific word classes. Class 3 includes
-  -- emoji and symbols such as ✝, which can form their own runs.
-  local class = vim.fn.charclass(char)
-  if class == 0 then
-    return character_types.WhiteSpace
-  end
-  if class == 2 or class > 3 or (long and class == 1) then
-    return character_types.Word
-  end
-  if class == 1 then
-    return character_types.Punctuation
-  end
-  return character_types.Unknown
-end
-
 local function word_motion_bounds(buffer, target, count, start_pos)
   local backward = target == "prev_word_start" or target == "prev_long_word_start"
   local next_start = target == "next_word_start" or target == "next_long_word_start"
@@ -146,8 +119,11 @@ local function word_motion_bounds(buffer, target, count, start_pos)
   local step = backward and position.prev_pos or position.next_pos
 
   local function type_at(pos)
-    local char = grapheme_at_pos(buffer, pos)
-    return char and character_type(char, long)
+    local category = word.category(grapheme_at_pos(buffer, pos))
+    if long and category == "punctuation" then
+      return "word"
+    end
+    return category
   end
 
   local function next_character(pos)
@@ -161,13 +137,13 @@ local function word_motion_bounds(buffer, target, count, start_pos)
     if current_type == next_type then
       return false
     end
-    if next_type == character_types.EndOfLine then
+    if next_type == "newline" then
       return true
     end
     if next_start then
-      return next_type ~= character_types.WhiteSpace
+      return next_type ~= "space"
     end
-    return current_type ~= character_types.WhiteSpace
+    return current_type ~= "space"
   end
 
   local current = start_pos
@@ -181,7 +157,7 @@ local function word_motion_bounds(buffer, target, count, start_pos)
 
     anchor = current
     -- Skip line breaks directly adjacent to the starting cursor.
-    while next_type == character_types.EndOfLine do
+    while next_type == "newline" do
       current, current_type = next_pos, next_type
       next_pos, next_type = next_character(current)
     end
@@ -191,7 +167,7 @@ local function word_motion_bounds(buffer, target, count, start_pos)
     end
 
     -- A block cursor already at a boundary starts the selection on the next cell.
-    if not current_type or current_type == character_types.EndOfLine or reached_boundary(current_type, next_type) then
+    if not current_type or current_type == "newline" or reached_boundary(current_type, next_type) then
       anchor = next_pos
     end
 

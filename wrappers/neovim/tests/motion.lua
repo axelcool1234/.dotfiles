@@ -1160,6 +1160,21 @@ local cases = {
     end,
   },
   {
+    name = "star adds boundaries to a Unicode word",
+    run = function()
+      reset_case({ "éclair prééclair éclair " }, 1, 0)
+      helix.apply_word_motion("next_word_end")
+
+      local seen = capture_echo(function()
+        helix.search_selection_detect_word_boundaries()
+      end)
+      assert_equal(seen[#seen], "register '/' set to '<éclair>'", "star should detect a whole Unicode word")
+
+      helix.search_next("forward")
+      assert_equal(helix.primary_range():start_cell(), { 1, 18 }, "n should skip the match inside a larger word")
+    end,
+  },
+  {
     name = "alt-star searches selections without word boundaries",
     run = function()
       reset_case({ "alphabeta" }, 1, 0)

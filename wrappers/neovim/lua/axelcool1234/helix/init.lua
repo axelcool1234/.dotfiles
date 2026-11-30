@@ -15,6 +15,7 @@ local selection_module = require("axelcool1234.helix.selection")
 local integer = require("axelcool1234.helix.integer")
 local case = require("axelcool1234.helix.case")
 local regex = require("axelcool1234.helix.regex")
+local word = require("axelcool1234.helix.word")
 
 local M = {}
 local selected_register_clear_ns = vim.api.nvim_create_namespace("axelcool1234-helix-selected-register")
@@ -296,10 +297,6 @@ local function text_cell_at_pos(pos)
   return position.grapheme_at(line, pos[2])
 end
 
-local function char_is_word(ch)
-  return ch ~= nil and ch ~= "\n" and ch:match("[%w_]") ~= nil
-end
-
 local function selection_search_fragment(entry, detect_word_boundaries)
   local text = entry:text()
   if text == "" then
@@ -328,11 +325,11 @@ local function selection_search_fragment(entry, detect_word_boundaries)
     next_char = text_cell_at_pos(next_pos)
   end
 
-  if char_is_word(start_char) and not char_is_word(prev_char) then
+  if word.category(start_char) == "word" and word.category(prev_char) ~= "word" then
     escaped = "<" .. escaped
   end
 
-  if char_is_word(end_char) and not char_is_word(next_char) then
+  if word.category(end_char) == "word" and word.category(next_char) ~= "word" then
     escaped = escaped .. ">"
   end
 

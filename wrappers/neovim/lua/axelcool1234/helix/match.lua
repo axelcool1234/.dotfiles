@@ -2,6 +2,7 @@ local M = {}
 local range_module = require("axelcool1234.helix.range")
 local transaction_module = require("axelcool1234.helix.transaction")
 local surround = require("axelcool1234.helix.surround")
+local word = require("axelcool1234.helix.word")
 
 function M.new(opts)
   local state = opts.state
@@ -674,65 +675,45 @@ function M.new(opts)
     return current
   end
 
-  local function char_kind(ch, long)
-    if ch == nil or ch == "" then
-      return "space"
-    end
-    if ch:match("%s") then
-      return "space"
-    end
-    if long then
-      return "word"
-    end
-    if ch:match("[%w_]") then
-      return "word"
-    end
-    return "punct"
-  end
-
   local function textobject_word_entry(source_entry, around, long)
-    local row = source_entry:cursor()[1]
+    local row, cursor_col = unpack(source_entry:cursor())
     local line = line_text(row)
-    if line == "" then
+
+    local function kind_at(col)
+      local category = word.category(position.grapheme_at(line, col))
+      if long and category and category ~= "space" then
+        return "word"
+      end
+      return category
+    end
+
+    local kind = kind_at(cursor_col)
+    if not kind or kind == "space" then
       return source_entry
     end
 
-    local line_len = position.grapheme_count(line)
-    local cursor_col = math.min(source_entry:cursor()[2], line_len + 1)
-    local anchor_col = cursor_col
-    local kind = char_kind(position.grapheme_at(line, anchor_col), long)
-    if kind == "space" then
-      return source_entry
-    end
-
-    local start_col = anchor_col
-    while start_col > 1 and char_kind(position.grapheme_at(line, start_col - 1), long) == kind do
+    local start_col = cursor_col
+    while kind_at(start_col - 1) == kind do
       start_col = start_col - 1
     end
 
-    local end_col = anchor_col
-    while end_col < line_len and char_kind(position.grapheme_at(line, end_col + 1), long) == kind do
+    local end_col = cursor_col
+    while kind_at(end_col + 1) == kind do
       end_col = end_col + 1
     end
 
     if around then
-      local right = end_col + 1
-      local right_whitespace = 0
-      while right <= line_len and (position.grapheme_at(line, right) or ""):match("%s") do
-        end_col = right
-        right = right + 1
-        right_whitespace = right_whitespace + 1
-      end
-      if right_whitespace == 0 then
-        local left = start_col - 1
-        while left >= 1 and (position.grapheme_at(line, left) or ""):match("%s") do
-          start_col = left
-          left = left - 1
+      if kind_at(end_col + 1) == "space" then
+        repeat
+          end_col = end_col + 1
+        until kind_at(end_col + 1) ~= "space"
+      else
+        while kind_at(start_col - 1) == "space" do
+          start_col = start_col - 1
         end
       end
     end
-    local entry = span_from_cells({ row, start_col }, { row, end_col })
-    return entry
+    return span_from_cells({ row, start_col }, { row, end_col })
   end
 
   local function line_is_blank(row)
