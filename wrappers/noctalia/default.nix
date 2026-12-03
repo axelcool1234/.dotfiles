@@ -120,10 +120,6 @@ let
   wallhavenPluginRuntimePkgs = [ ];
 
   userTemplates = {
-    luciole = {
-      input_path = "${inputs.luciole}/assets/noctalia/colors.toml";
-      output_path = "$XDG_CONFIG_HOME/luciole/colors.toml";
-    };
     discord-midnight-vesktop = {
       input_path = "${inputs.noctalia-templates}/discord/discord-midnight.css";
       output_path = "$XDG_CONFIG_HOME/vesktop/themes/noctalia.theme.css";
@@ -168,6 +164,7 @@ let
     "gtk4"
     "helix"
     "kitty"
+    "luciole"
     "qt"
   ]
   ++ lib.optional (hostVars.compositor == "niri") "niri";
@@ -310,8 +307,9 @@ in
         clipboard_keep_from_closed_apps = true;
         launch_apps_as_systemd_services = hostVars.isNixosHost;
         password_style = "random";
-        app_icon_colorize = true;
         app_icon_color = "secondary";
+        polkit_colorize_icons = true;
+        screen_time_colorize_icons = true;
 
         # Match v4's visual screen-corner radius. These are decorative black
         # cutouts, distinct from pointer-triggered hot corners.
@@ -324,7 +322,6 @@ in
           save_to_file = true;
           copy_to_clipboard = true;
           freeze_screen = true;
-          close_on_copy = true;
         };
 
         panel = {
@@ -337,10 +334,13 @@ in
         launcher = {
           categories = true;
           show_icons = true;
+          colorize_icons = true;
           compact = false;
           app_grid = true;
           sort_by_usage = true;
         };
+
+        window_switcher.colorize_icons = true;
 
         session = {
           grid = true;
@@ -390,6 +390,7 @@ in
 
       notification = {
         enable_daemon = true;
+        colorize_icons = true;
         position = "top_right";
         background_opacity = 0.93;
       };
@@ -398,6 +399,8 @@ in
         position = "top_right";
         background_opacity = 0.93;
       };
+
+      audio.colorize_icons = true;
 
       lockscreen = {
         enabled = true;
@@ -459,8 +462,10 @@ in
       };
 
       widget = {
+        active_window.colorize_icons = true;
         workspaces = {
           style = "regular";
+          colorize_icons = true;
           max_label_chars = 2;
           labels_only_when_occupied = true;
           # v4 sized these from the 31 px spacious capsule: 31 * 0.7 ≈ 21 px.
@@ -474,11 +479,13 @@ in
         };
         taskbar = {
           only_active_workspace = true;
+          colorize_icons = true;
           icon_scale = 0.8;
         };
         tray = {
           hide_passive = false;
           drawer = true;
+          colorize_icons = true;
           icon_color = "secondary";
         };
         media = {
@@ -554,7 +561,10 @@ in
         };
       };
 
-      dock.enabled = false;
+      dock = {
+        enabled = false;
+        colorize_icons = true;
+      };
       desktop_widgets.enabled = false;
 
       # v4's Rope plugin is replaced by the native screenshot-region command.

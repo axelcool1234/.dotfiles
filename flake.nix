@@ -69,11 +69,11 @@
 
     # Noctalia v5 shell.
     noctalia = {
-      url = "github:noctalia-dev/noctalia/v5.4.1";
+      url = "github:noctalia-dev/noctalia";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
-    # Native Wayland file manager and its matching Noctalia palette template.
+    # Native Wayland file manager.
     luciole = {
       url = "github:noctalia-dev/luciole";
       inputs.nixpkgs.follows = "nixpkgs";
