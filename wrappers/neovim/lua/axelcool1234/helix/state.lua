@@ -18,12 +18,13 @@ function M.current_pos_1indexed()
   return { row, position.grapheme_col_from_byte_col0(line, col0) }
 end
 
+function M.buffer_cursor_pos(buffer, pos)
+  local row, col = position.boundary_to_byte(buffer, position.boundary_before_cell(buffer, pos))
+  return { row + 1, col }
+end
+
 function M.move_cursor_to_pos(pos)
-  local buffer = current_buffer()
-  local row = math.max(1, math.min(pos[1], position.line_count(buffer)))
-  local col = math.max(1, math.min(pos[2], position.cursor_max_column(buffer, row)))
-  local line = position.line_text(buffer, row)
-  vim.api.nvim_win_set_cursor(0, { row, position.byte_col0_from_grapheme_col(line, col) })
+  vim.api.nvim_win_set_cursor(0, M.buffer_cursor_pos(current_buffer(), pos))
 end
 
 local function cursor_preview_cell(buffer, pos)
@@ -240,7 +241,8 @@ function M.new(opts)
     state.preview.buffer = buffer
     for index, range in ipairs(selection.ranges) do
       if not range:is_cursor() then
-        local start_row, start_col, end_row, end_col = range:byte_range()
+        local start_row, start_col = position.boundary_to_extmark(buffer, range:from())
+        local end_row, end_col = position.boundary_to_extmark(buffer, range:to())
         vim.api.nvim_buf_set_extmark(buffer, state.preview.selection_namespace, start_row, start_col, {
           end_row = end_row,
           end_col = end_col,
@@ -250,6 +252,10 @@ function M.new(opts)
 
       if index ~= selection.primary_index then
         local cursor_pos = range:cursor()
+        if cursor_pos[1] > position.line_count(buffer) then
+          local row = position.line_count(buffer)
+          cursor_pos = { row, position.cursor_max_column(buffer, row) }
+        end
         local cursor_cell = cursor_preview_cell(buffer, cursor_pos)
         vim.api.nvim_buf_set_extmark(
           buffer,

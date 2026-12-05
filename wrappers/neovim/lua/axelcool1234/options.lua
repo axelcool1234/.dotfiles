@@ -22,6 +22,7 @@ vim.opt.smartcase = true
 vim.opt.termguicolors = true
 vim.opt.list = true
 vim.opt.virtualedit = "onemore"
+vim.opt.fixendofline = false
 vim.opt.listchars = {
   tab = "» ",
   trail = "·",

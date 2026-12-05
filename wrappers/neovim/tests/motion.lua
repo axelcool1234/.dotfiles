@@ -8,6 +8,7 @@ end
 local helix = require("axelcool1234.helix")
 local pickers = require("axelcool1234.pickers")
 local position = require("axelcool1234.helix.position")
+local range_module = require("axelcool1234.helix.range")
 local state_module = require("axelcool1234.helix.state")
 local headless_insert = require("wrappers.neovim.tests.support.headless_insert")
 
@@ -23,6 +24,7 @@ local function reset_case(lines, row, col0)
   vim.wait(50)
   vim.cmd("enew!")
   vim.bo.filetype = "text"
+  vim.bo.endofline = false
   vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
   vim.api.nvim_win_set_cursor(0, { row, col0 })
 end
@@ -224,9 +226,10 @@ local function selection_texts()
   end
 
   local texts = {}
+  local buffer = vim.api.nvim_get_current_buf()
   for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, { details = true })) do
-    local pieces = vim.api.nvim_buf_get_text(0, mark[2], mark[3], mark[4].end_row, mark[4].end_col, {})
-    texts[#texts + 1] = table.concat(pieces, "\n")
+    local range = range_module.from_byte_range(buffer, mark[2], mark[3], mark[4].end_row, mark[4].end_col)
+    texts[#texts + 1] = range:text()
   end
 
   return texts
@@ -2129,12 +2132,18 @@ local cases = {
     end,
   },
   {
-    name = "select whole buffer leaves cursor on eof cell of last line",
+    name = "select whole buffer selects a present final newline",
     run = function()
       reset_case({ "abc", "def" }, 1, 0)
+      vim.bo.endofline = true
       helix.select_whole_buffer()
-      assert_equal(vim.api.nvim_win_get_cursor(0), { 2, 3 }, "% should leave the cursor on the eof cell of the last line")
-      assert_equal(selection_texts(), { "abc\ndef" }, "% should still select the whole buffer")
+      assert_equal(vim.api.nvim_win_get_cursor(0), { 2, 3 }, "% should leave the cursor on the final newline")
+      assert_equal(selection_texts(), { "abc\ndef\n" }, "% should include the final newline")
+
+      reset_case({ "abc", "def" }, 1, 0)
+      helix.select_whole_buffer()
+      assert_equal(vim.api.nvim_win_get_cursor(0), { 2, 2 }, "% should land on the last grapheme without a final newline")
+      assert_equal(selection_texts(), { "abc\ndef" }, "% should select the unterminated buffer")
     end,
   },
   {
@@ -2251,7 +2260,7 @@ local cases = {
       helix.flip_selection_direction()
       assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 0 }, "flipped selection should place the cursor at the start")
       helix.ensure_forward_selection_direction()
-      assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 3 }, "ensure forward should place the cursor back at the end")
+      assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 2 }, "ensure forward should place the cursor on the last grapheme")
     end,
   },
   {
@@ -2803,7 +2812,7 @@ local cases = {
     run = function()
       reset_case({ "alpha", "beta", "gamma" }, 2, 0)
 
-      helix.extend_line_below()
+      helix.extend_line()
       helix.delete("a")
       assert_equal(current_lines(), { "alpha", "gamma" }, "x d should delete the selected whole line")
 
@@ -2816,7 +2825,7 @@ local cases = {
     name = "linewise paste after on last line appends a new line",
     run = function()
       reset_case({ "alpha", "beta" }, 1, 0)
-      helix.extend_line_below()
+      helix.extend_line()
       helix.yank_selection("a")
 
       reset_case({ "alpha", "beta" }, 2, 0)

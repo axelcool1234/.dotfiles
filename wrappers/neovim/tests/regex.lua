@@ -25,6 +25,7 @@ local function reset(lines, first, last, backward)
   helix.exit_select_mode()
   vim.cmd("enew!")
   vim.bo.filetype = "text"
+  vim.bo.endofline = false
   vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
   first = first or { 1, 1 }
   last = last or { #lines, position.grapheme_count(lines[#lines]) }

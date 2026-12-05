@@ -1,5 +1,6 @@
 local helix = require("axelcool1234.helix")
 require("axelcool1234.remaps")
+require("axelcool1234.options")
 local pickers = require("axelcool1234.pickers")
 local position = require("axelcool1234.helix.position")
 local state_module = require("axelcool1234.helix.state")
@@ -14,6 +15,7 @@ end
 local function reset_case(lines, row, col0)
   vim.cmd("enew!")
   vim.bo.filetype = "text"
+  vim.bo.endofline = false
   local undo_levels = vim.o.undolevels
   vim.bo.undolevels = -1
   vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
@@ -40,6 +42,16 @@ local function with_fresh_tab(run)
   if not ok then
     error(err)
   end
+end
+
+local function with_text_file(text, run)
+  local file = vim.fn.tempname() .. ".txt"
+  vim.fn.writefile(vim.split(text, "\n", { plain = true }), file, "b")
+  with_fresh_tab(function()
+    vim.cmd.edit(file)
+    run(file)
+  end)
+  vim.fn.delete(file)
 end
 
 local function with_getchar(value, run)
@@ -228,6 +240,85 @@ local cases = {
       helix.apply_word_motion("next_word_start", 2)
       assert_equal(helix.primary_range():anchor_cell(), anchor, "word motion in select mode should retain its anchor")
       assert_equal(selection_texts(), { "one two " }, "select-mode word motion should extend through the count")
+    end,
+  },
+  {
+    name = "counted x selects lines from a freshly opened file",
+    run = function()
+      with_text_file("one\ntwo\nthree\nfour\n", function()
+        feed("2x")
+        assert_equal(selection_texts(), { "one\ntwo\n" }, "2x should select two lines from a lone cursor")
+        feed("d")
+        assert_equal(current_lines(), { "three", "four" }, "d should delete both selected lines")
+      end)
+
+      reset_case({ "", "second", "third", "fourth" })
+      feed("2x")
+      assert_equal(selection_texts(), { "\nsecond\nthird\n" }, "the newline cell already covers an empty line")
+
+      reset_case({ "one", "two", "three", "four" })
+      feed("miwgg2x")
+      assert_equal(selection_texts(), { "one\ntwo\n" }, "2x should work with an active cursor selection")
+      feed("999x")
+      assert_equal(selection_texts(), { "one\ntwo\nthree\nfour" }, "x should clamp the count at the final line")
+      feed("d")
+      assert_equal(current_lines(), { "" }, "deleting the clamped selection should empty the buffer")
+    end,
+  },
+  {
+    name = "x extends a backward line selection upward",
+    run = function()
+      with_text_file("one\ntwo\nthree\nfour\n", function()
+        feed("jx<M-;>x")
+        assert_equal(selection_texts(), { "one\ntwo\n" }, "x should extend toward the head of a backward selection")
+        assert_equal(helix.primary_range():anchor_cell(), { 2, 4 }, "the cursor should stay opposite the anchor")
+        assert_equal(helix.primary_range():cursor(), { 1, 1 }, "the cursor should land at the start of the upper line")
+        feed("d")
+        assert_equal(current_lines(), { "three", "four" }, "d should delete the backward selection")
+      end)
+    end,
+  },
+  {
+    name = "the final newline in a file is selectable and undoable",
+    run = function()
+      with_text_file("one\n", function(file)
+        feed("f<CR>")
+        assert_equal(selection_texts(), { "one\n" }, "f<Enter> should select the final newline")
+        assert_equal(helix.primary_range():cursor(), { 1, 4 }, "the cursor should land on the final newline")
+        feed("d")
+        assert_equal(current_lines(), { "" }, "deleting the range should remove the text")
+        assert_equal(vim.bo.endofline, false, "deleting the range should remove the final newline")
+        feed("u")
+        assert_equal(selection_texts(), { "one\n" }, "undo should restore the final newline in the selection")
+        feed("U")
+        vim.cmd.write()
+        assert_equal(vim.fn.getfsize(file), 0, "redo should remove the final newline on disk")
+      end)
+
+      with_text_file("one", function()
+        feed("f<CR>")
+        assert_equal(selection_texts(), { "o" }, "f<Enter> should stay put without a final newline")
+      end)
+    end,
+  },
+  {
+    name = "word counts stop after the final newline only when present",
+    run = function()
+      with_text_file("one two\n", function()
+        feed("999w")
+        assert_equal(helix.primary_range():cursor(), { 2, 1 }, "999w should reach the boundary after the final newline")
+        assert_equal(selection_texts(), { "" }, "the EOF position should be empty")
+        feed("xd")
+        assert_equal(current_lines(), { "one two" }, "x and d at EOF should leave the text alone")
+        assert_equal(vim.bo.endofline, true, "deleting at EOF should keep the underlying newline")
+      end)
+
+      with_text_file("one two", function()
+        feed("999w")
+        assert_equal(selection_texts(), { "two" }, "999w should finish on the last word without a final newline")
+        feed("d")
+        assert_equal(current_lines(), { "one " }, "deleting should remove the last word")
+      end)
     end,
   },
   {

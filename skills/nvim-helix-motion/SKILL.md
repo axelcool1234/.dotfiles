@@ -61,10 +61,11 @@ Grapheme columns are not byte offsets or Unicode scalar counts. Always use the
 grapheme helpers in `position.lua`; regressions should cover multibyte text such
 as `∀` and multi-codepoint grapheme clusters.
 
-Newline is a first-class selectable cell. On a non-final line,
-`cursor_max_column()` may be one past the last text grapheme because that cell
-represents the newline. Motions and edits must decide how newline cells behave,
-not discard them as invalid columns.
+Newline is a first-class selectable cell, including the terminal LF when
+`position.has_final_newline()` is true. The boundary after that LF is on a
+logical row beyond the physical buffer. Use `boundary_to_extmark()` to track
+that boundary and `boundary_to_byte()` for physical text APIs. The same
+logical range supplies its newline to yanks and transactions.
 
 ## Implementation Rules
 
@@ -160,6 +161,33 @@ Headless `feedkeys()` and mapping-description checks can differ from live UI
 behavior. Treat a known headless limitation separately from model/edit
 regressions, and use direct command calls for Unicode and transaction tests when
 possible.
+
+### Differential Testing
+
+The local Helix clone at `~/Projects/helix` has a `headless-replay` branch
+with `--keys` enabled by the Rust `integration` feature. Build it with
+`cargo build --locked -p helix-term --features integration --bin hx`. Use the
+Helix revision pinned by `modded-helix` in `flake.lock` and pass the wrapper's
+config path from `hx --health` when testing local bindings.
+
+```bash
+~/Projects/helix/target/debug/hx --config /path/to/config.toml --keys '2x' fixture.txt
+```
+
+Replay sends Helix macro notation through the real keymap and emits JSON with
+the final buffer text, mode, ordered ranges, and primary index. The directed
+anchor and head and the cursor are zero-based UTF-8 byte offsets. Compare those
+observations against Neovim's real mappings. Run from matching starting states
+on identical fixture bytes. A freshly opened file can start with a lone cursor
+while typing the same text can leave a Neovim selection active. Test both
+entry points when relevant and make final newlines explicit in file fixtures.
+Check local mappings and documented preferences before classifying a mismatch.
+
+If replay fails, inspect and repair the `--keys` implementation on the local
+`headless-replay` branch as part of the differential test. Rebuild it, run the
+`replay_keys_reports_directed_byte_offsets` integration test, and rerun the
+fixture that exposed the failure. Preserve Helix's motion behavior and
+derive the comparison from the state after real key dispatch.
 
 When useful, port behavioral cases from:
 

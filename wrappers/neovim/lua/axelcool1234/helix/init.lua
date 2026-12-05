@@ -1467,17 +1467,6 @@ local function toggle_block_comments_for_entries(entries)
   return tracker:resolve(), true
 end
 
-local function linewise_entry_from_entry(entry, end_row)
-  local start_pos = { entry:start_cell()[1], 1 }
-  local end_pos = { end_row, line_cursor_max_column(end_row) }
-
-  if entry:anchor_cell()[1] > entry:cursor()[1] or (entry:anchor_cell()[1] == entry:cursor()[1] and entry:anchor_cell()[2] > entry:cursor()[2]) then
-    return span_from_cells(end_pos, start_pos)
-  end
-
-  return span_from_cells(start_pos, end_pos)
-end
-
 local function entry_starts_before(left, right)
   if left:start_cell()[1] == right:start_cell()[1] then
     if left:start_cell()[2] == right:start_cell()[2] then
@@ -3318,9 +3307,8 @@ function M.delete(register_name)
   local transaction = history.undo_scope(selection)
   local cursor_is_on_newline = pos_is_newline(pos[1], pos[2])
   if cursor_is_on_newline then
-    local line = line_text(pos[1])
-    vim.api.nvim_buf_set_text(0, pos[1] - 1, #line, pos[1], 0, {})
-    state_module.move_cursor_to_pos({ pos[1], position.grapheme_count(line) + 1 })
+    delete_selection(selection)
+    state_module.move_cursor_to_pos(pos)
     transaction.commit_now()
     return
   end
@@ -3558,21 +3546,22 @@ function M.goto_match()
   match.goto_match()
 end
 
-function M.extend_line_below()
+function M.extend_line()
   local last_row = position.line_count(current_buffer())
   local source = current_selection()
+  local count = vim.v.count1
+  local backward = source:primary():direction() < 0
 
   local selection = source:transform(function(entry)
-    if state.extend_mode_active() then
-      local extra_rows = entry_is_full_line(entry) and vim.v.count1 or (vim.v.count1 - 1)
-      local end_row = math.min(entry:end_cell()[1] + extra_rows, last_row)
-      return linewise_entry_from_entry(entry, end_row)
-    elseif state.preview_active() then
-      local extra_rows = entry_is_full_line(entry) and vim.v.count1 or (vim.v.count1 - 1)
-      local end_row = math.min(entry:end_cell()[1] + extra_rows, last_row)
-      return full_line_entry(entry:start_cell()[1], end_row)
+    local extra_rows = entry_is_full_line(entry) and count or (count - 1)
+    local start_row = entry:start_cell()[1]
+    local end_row = entry:end_cell()[1]
+    if backward then
+      local start_pos = { math.max(start_row - extra_rows, 1), 1 }
+      local end_pos = { end_row, line_cursor_max_column(end_row) }
+      return span_from_cells(end_pos, start_pos)
     end
-    return full_line_entry(entry:cursor()[1])
+    return full_line_entry(start_row, math.min(end_row + extra_rows, math.max(last_row, start_row)))
   end)
 
   set_preview_selection(selection)
@@ -3762,13 +3751,10 @@ function M.format_selections()
 end
 
 function M.select_whole_buffer()
-  local last_row = vim.fn.line("$")
-  local last_col = line_cursor_max_column(last_row)
+  local last_row = position.line_count(current_buffer())
   local keep_select_mode = state.extend_mode_active()
   local selection = current_selection():transform(function()
-    local entry = span_from_cells({ 1, 1 }, { last_row, last_col })
-    entry.visual_cursor = { last_row, last_col }
-    return entry
+    return full_line_entry(1, last_row)
   end)
 
   state.set_preview_selection(selection)
@@ -4291,8 +4277,8 @@ function M.setup_autocmds()
       if state.preview.buffer and not state.preview.updating and not state.extend_mode_active() then
         local preview = state.preview_selection()
         local primary_range = preview and preview:primary() or nil
-        local expected_cursor = primary_range and primary_range:cursor() or nil
-        if not expected_cursor or not vim.deep_equal(state_module.current_pos_1indexed(), expected_cursor) then
+        local expected_cursor = primary_range and state_module.buffer_cursor_pos(current_buffer(), primary_range:cursor())
+        if not expected_cursor or not vim.deep_equal(vim.api.nvim_win_get_cursor(0), expected_cursor) then
           state.clear_preview()
         end
       end

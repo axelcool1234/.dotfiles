@@ -14,6 +14,7 @@ end
 
 vim.cmd("enew!")
 local buffer = vim.api.nvim_get_current_buf()
+vim.bo[buffer].endofline = false
 vim.api.nvim_buf_set_lines(buffer, 0, -1, false, { "∀x", "é👍🏽", "👨‍👩‍👧‍👦z", "🇺🇸q" })
 
 assert_equal(integer.increment("0xff", 1), "0x100", "integer transforms should preserve radix semantics")
@@ -117,5 +118,23 @@ assert_equal(view_state.selection_for_view(second_win):primary():cursor(), { 1, 
 vim.cmd("close!")
 view_state.forget_view(second_win)
 view_state.forget_view(first_win)
+
+vim.cmd("enew!")
+buffer = vim.api.nvim_get_current_buf()
+vim.api.nvim_buf_set_lines(buffer, 0, -1, false, { "∀" })
+vim.bo[buffer].endofline = true
+local final_newline = range_module.cursor_cell(buffer, { 1, 2 })
+local after_newline = final_newline:to()
+assert_equal(final_newline:text(), "\n", "the final newline should be a selectable cell")
+assert_equal(after_newline, position.boundary(2, 0), "EOF should follow the final newline")
+assert_equal({ position.boundary_to_byte(buffer, after_newline) }, { 0, 3 }, "text APIs should receive the physical endpoint")
+assert_equal({ position.boundary_to_extmark(buffer, after_newline) }, { 1, 0 }, "extmarks should distinguish EOF from the final newline")
+
+local append = transaction_module.new(buffer)
+local appended = append:track_insertion(after_newline)
+append:insert(after_newline, "β\n")
+assert_equal(append:apply().ranges[appended]:text(), "β\n", "inserting at EOF should preserve the preceding newline")
+assert_equal(vim.api.nvim_buf_get_lines(buffer, 0, -1, false), { "∀", "β" }, "EOF insertion should add a physical line")
+assert_equal(vim.bo[buffer].endofline, true, "an EOF insertion ending in LF should keep the final newline")
 
 print("selection-model-tests-ok")

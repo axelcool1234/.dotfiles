@@ -126,6 +126,20 @@ function M.line_text(buffer, row)
   return vim.api.nvim_buf_get_lines(buffer, row - 1, row, false)[1] or ""
 end
 
+function M.has_final_newline(buffer)
+  if not vim.bo[buffer].endofline then
+    return false
+  end
+  if M.line_count(buffer) > 1 or M.line_text(buffer, 1) ~= "" then
+    return true
+  end
+  -- Neovim exposes one empty line for both a zero-byte file and a file
+  -- containing only LF. The latter has a first byte in the buffer.
+  return vim.api.nvim_buf_call(buffer, function()
+    return vim.fn.byte2line(1) == 1
+  end)
+end
+
 function M.text_end_column(buffer, row)
   return math.max(M.grapheme_count(M.line_text(buffer, row)), 1)
 end
@@ -135,13 +149,24 @@ function M.cursor_max_column(buffer, row)
 end
 
 function M.clamp_pos(buffer, pos)
-  local row = math.max(1, math.min(pos[1], M.line_count(buffer)))
+  local last = M.line_count(buffer)
+  if pos[1] > last and M.has_final_newline(buffer) then
+    return { last + 1, 1 }
+  end
+  local row = math.max(1, math.min(pos[1], last))
   local col = math.max(1, math.min(pos[2], M.cursor_max_column(buffer, row)))
   return { row, col }
 end
 
 function M.clamp_boundary(buffer, point)
-  local row = math.max(1, math.min(point.row, M.line_count(buffer)))
+  local last = M.line_count(buffer)
+  if point.row > last then
+    if M.has_final_newline(buffer) then
+      return M.boundary(last + 1, 0)
+    end
+    return M.boundary(last, M.grapheme_count(M.line_text(buffer, last)))
+  end
+  local row = math.max(1, point.row)
   local col = math.max(0, math.min(point.col, M.grapheme_count(M.line_text(buffer, row))))
   return M.boundary(row, col)
 end
@@ -183,13 +208,30 @@ end
 
 function M.boundary_to_byte(buffer, point)
   local clamped = M.clamp_boundary(buffer, point)
+  local last = M.line_count(buffer)
+  if clamped.row > last then
+    return last - 1, #M.line_text(buffer, last)
+  end
   local line = M.line_text(buffer, clamped.row)
   return clamped.row - 1, M.byte_col0_from_grapheme_col(line, clamped.col + 1)
+end
+
+-- Extmarks can track the logical boundary after the final LF as a row
+-- beyond the buffer. Text APIs and the window cursor use physical positions.
+function M.boundary_to_extmark(buffer, point)
+  local last = M.line_count(buffer)
+  if point.row > last and M.has_final_newline(buffer) then
+    return last, 0
+  end
+  return M.boundary_to_byte(buffer, point)
 end
 
 function M.boundary_from_byte(buffer, row0, byte_col0)
   local line_count = M.line_count(buffer)
   if row0 >= line_count then
+    if M.has_final_newline(buffer) then
+      return M.boundary(line_count + 1, 0)
+    end
     local last_line = M.line_text(buffer, line_count)
     return M.boundary(line_count, M.grapheme_count(last_line))
   end
@@ -205,7 +247,10 @@ end
 
 function M.is_newline_pos(buffer, pos)
   local clamped = M.clamp_pos(buffer, pos)
-  return clamped[1] < M.line_count(buffer) and clamped[2] == M.cursor_max_column(buffer, clamped[1])
+  local row = clamped[1]
+  local last = M.line_count(buffer)
+  return clamped[2] == M.cursor_max_column(buffer, row)
+    and (row < last or (row == last and M.has_final_newline(buffer)))
 end
 
 function M.byte_before_cell(buffer, pos)
@@ -226,7 +271,7 @@ function M.next_pos(buffer, pos)
     return { row, col + 1 }
   end
 
-  if row < M.line_count(buffer) then
+  if M.is_newline_pos(buffer, clamped) then
     return { row + 1, 1 }
   end
 

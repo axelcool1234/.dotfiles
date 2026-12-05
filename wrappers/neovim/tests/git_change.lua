@@ -43,8 +43,10 @@ local function assert_selection(text, label)
   local highlights = vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, { details = true })
   assert_equal(#highlights, 1, label .. " should render one highlight")
   local mark = highlights[1]
-  local rendered = vim.api.nvim_buf_get_text(0, mark[2], mark[3], mark[4].end_row, mark[4].end_col, {})
-  assert_equal(table.concat(rendered, "\n"), text, label .. " should highlight the complete selection")
+  local range = require("axelcool1234.helix.range").from_byte_range(
+    vim.api.nvim_get_current_buf(), mark[2], mark[3], mark[4].end_row, mark[4].end_col
+  )
+  assert_equal(range:text(), text, label .. " should highlight the complete selection")
 end
 
 vim.fn.mkdir(root, "p")
@@ -77,7 +79,7 @@ local ok, err = xpcall(function()
   assert_selection(proof, "]g should select the entire Lean replacement")
   assert_equal(helix.primary_range():direction(), 1, "]g should select forward")
   keys("]g")
-  assert_selection(changed[9], "]g should advance to a separate change")
+  assert_selection(changed[9] .. "\n", "]g should advance to a separate change")
   keys("[g")
   assert_selection(proof, "[g should select the entire previous replacement")
   assert_equal(helix.primary_range():direction(), -1, "[g should select backward")

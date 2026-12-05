@@ -538,7 +538,7 @@ local keys = {
   { "Lowercase selections", "`", function() helix.set_selection_case("lower") end },
   { "Uppercase selections", "<A-`>", function() helix.set_selection_case("upper") end },
 
-  { "Extend line below", "x", helix.extend_line_below },
+  { "Extend line", "x", helix.extend_line },
   { "Extend selections to line bounds", "X", helix.extend_to_line_bounds },
   { "Shrink selections to line bounds", "<A-x>", helix.shrink_to_line_bounds },
   { "Select whole buffer", "%", helix.select_whole_buffer, opts = { nowait = true } },

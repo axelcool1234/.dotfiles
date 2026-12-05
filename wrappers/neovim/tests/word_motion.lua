@@ -10,6 +10,7 @@ end
 local function reset(lines, row, col0)
   vim.cmd("enew!")
   vim.bo.filetype = "text"
+  vim.bo.endofline = false
   local undolevels = vim.bo.undolevels
   vim.bo.undolevels = -1
   vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)

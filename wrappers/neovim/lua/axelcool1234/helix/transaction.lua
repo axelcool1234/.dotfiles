@@ -26,7 +26,7 @@ local function replacement_lines(text)
 end
 
 local function point_mark(buffer, namespace, point, affinity)
-  local row, col = position.boundary_to_byte(buffer, point)
+  local row, col = position.boundary_to_extmark(buffer, point)
   return vim.api.nvim_buf_set_extmark(buffer, namespace, row, col, {
     right_gravity = affinity_gravity[affinity] ~= false,
   })
@@ -256,6 +256,33 @@ function Transaction:with_selection(selection)
   return self
 end
 
+local function apply_edit(buffer, edit)
+  local start_row, start_col, end_row, end_col = edit.range:byte_range()
+  local last_row = position.line_count(buffer)
+  if edit.range:to().row <= last_row then
+    vim.api.nvim_buf_set_text(buffer, start_row, start_col, end_row, end_col, edit.replacement)
+    return
+  end
+
+  local replacement = edit.replacement
+  local after_newline = edit.range:from().row > last_row
+  if after_newline and (#replacement == 0 or (#replacement == 1 and replacement[1] == "")) then
+    return
+  end
+
+  -- The final newline lives in 'endofline', outside Neovim's text API.
+  local final_newline = #replacement > 1 and replacement[#replacement] == ""
+  if final_newline then
+    replacement = vim.list_slice(replacement, 1, #replacement - 1)
+  end
+  if after_newline then
+    vim.api.nvim_buf_set_lines(buffer, last_row, last_row, false, replacement)
+  else
+    vim.api.nvim_buf_set_text(buffer, start_row, start_col, end_row, end_col, replacement)
+  end
+  vim.bo[buffer].endofline = final_newline
+end
+
 function Transaction:apply()
   validate_edits(self.edits)
   local namespace = vim.api.nvim_create_namespace("axelcool1234-helix-transaction")
@@ -267,9 +294,7 @@ function Transaction:apply()
   end
 
   for index = #self.edits, 1, -1 do
-    local edit = self.edits[index]
-    local start_row, start_col, end_row, end_col = edit.range:byte_range()
-    vim.api.nvim_buf_set_text(self.buffer, start_row, start_col, end_row, end_col, edit.replacement)
+    apply_edit(self.buffer, self.edits[index])
   end
 
   local ranges = {}

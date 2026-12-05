@@ -47,6 +47,7 @@ local function reset_case(lines, filetype, row, col0)
   vim.wait(20)
   vim.cmd("enew!")
   vim.bo.filetype = filetype or "text"
+  vim.bo.endofline = false
   vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
   if filetype and filetype ~= "text" then
     pcall(vim.treesitter.start, 0)

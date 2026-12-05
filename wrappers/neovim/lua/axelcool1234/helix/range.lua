@@ -101,9 +101,8 @@ function Range:end_cell()
   return position.cell_before_boundary(buffer_for(self), self:to())
 end
 
--- A user-facing block cursor covers one grapheme (or the synthetic newline
--- cell). At the end of the final line there is no cell to cover, so the cursor
--- is represented by an empty range.
+-- A user-facing block cursor covers one grapheme or newline. At EOF there is
+-- no cell to cover, so the cursor is represented by an empty range.
 function Range:is_cursor()
   return self.kind == "cursor"
 end
@@ -133,7 +132,11 @@ function Range:text()
   local buffer = buffer_for(self)
   local start_row, start_col, end_row, end_col = self:byte_range()
   local pieces = vim.api.nvim_buf_get_text(buffer, start_row, start_col, end_row, end_col, {})
-  return table.concat(pieces, "\n")
+  local text = table.concat(pieces, "\n")
+  if self:to().row > position.line_count(buffer) and not self:is_empty() then
+    text = text .. "\n"
+  end
+  return text
 end
 
 function Range:overlaps(other)

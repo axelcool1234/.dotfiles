@@ -62,7 +62,7 @@ function M.new(opts)
   end
 
   local function snapshot_from(selection)
-    return { selection = selection:copy() }
+    return { selection = selection:copy(), endofline = vim.bo[selection.buffer].endofline }
   end
 
   local function record_snapshot(buffer, seq, selection, branch_from_seq)
@@ -206,6 +206,7 @@ function M.new(opts)
       return false
     end
 
+    vim.bo[buffer].endofline = snapshot.endofline
     local selection = materialize_snapshot(snapshot)
 
     state.exit_extend_mode()
