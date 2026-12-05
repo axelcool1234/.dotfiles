@@ -177,13 +177,12 @@ function M.new(opts)
     return { cursor_pos[1] - 1, start_col, cursor_pos[1] - 1, end_col }
   end
 
-  local function language_tree_for_entry(source_entry)
+  local function language_tree_for_range(range)
     local parser = vim.treesitter.get_parser(current_buffer(), nil, { error = false })
     if not parser then
       return nil
     end
 
-    local range = entry_cursor_range(source_entry)
     parser:parse(range)
 
     local ok, language_tree = pcall(parser.language_for_range, parser, range)
@@ -198,7 +197,7 @@ function M.new(opts)
   end
 
   local function language_context_for_entry(source_entry)
-    local tree_context = language_tree_for_entry(source_entry)
+    local tree_context = language_tree_for_range(entry_cursor_range(source_entry))
     if not tree_context then
       return nil
     end
@@ -238,9 +237,13 @@ function M.new(opts)
     return source_entry:byte_range()
   end
 
-  local function ts_node_range_positions(node)
+  local function ts_node_range(node)
     local start_row, start_col, end_row, end_col = node:range()
-    local range = range_module.from_byte_range(current_buffer(), start_row, start_col, end_row, end_col)
+    return range_module.from_byte_range(current_buffer(), start_row, start_col, end_row, end_col)
+  end
+
+  local function ts_node_range_positions(node)
+    local range = ts_node_range(node)
     return range:start_cell(), range:end_cell()
   end
 
@@ -268,20 +271,6 @@ function M.new(opts)
     end)
 
     return seed_node
-  end
-
-  local function named_treesitter_seed_node(source_entry)
-    local context = language_context_for_entry(source_entry)
-    if not context then
-      return nil, nil
-    end
-
-    local node = find_treesitter_seed_node(source_entry, context.tree, context.language_tree)
-    while node and not node:named() do
-      node = node:parent()
-    end
-
-    return context, node
   end
 
   local function treesitter_node_entry(node, around)
@@ -375,19 +364,15 @@ function M.new(opts)
     return best or candidates[#candidates].entry
   end
 
-  local function selected_or_seed_treesitter_node(source_entry)
-    local _, seed_node = named_treesitter_seed_node(source_entry)
-    if not seed_node then
-      return nil
-    end
-
-    for _, candidate in ipairs(treesitter_node_candidates(source_entry, true)) do
-      if same_entry_range(source_entry, candidate.entry:start_cell(), candidate.entry:end_cell()) then
-        return candidate.node
+  local function selected_or_seed_treesitter_node(source_entry, include_tokens)
+    local range = { entry_range_for_treesitter(source_entry) }
+    local context = language_tree_for_range(range)
+    if context then
+      if include_tokens then
+        return context.language_tree:node_for_range(range)
       end
+      return context.language_tree:named_node_for_range(range)
     end
-
-    return seed_node
   end
 
   local function edge_named_sibling(node, edge)
@@ -425,20 +410,19 @@ function M.new(opts)
     return nil
   end
 
-  local function treesitter_sibling_entry(source_entry, direction, count)
-    local current_node = selected_or_seed_treesitter_node(source_entry)
+  local function treesitter_sibling_entry(source_entry, direction, count, include_tokens)
+    local current_node = selected_or_seed_treesitter_node(source_entry, include_tokens)
     if not current_node then
       return source_entry
     end
 
+    local forward = direction == "forward"
+    local method = include_tokens and (forward and "next_sibling" or "prev_sibling")
+      or (forward and "next_named_sibling" or "prev_named_sibling")
     for _ = 1, count do
       local sibling = nil
       while current_node and not sibling do
-        if direction == "forward" then
-          sibling = current_node:next_named_sibling()
-        else
-          sibling = current_node:prev_named_sibling()
-        end
+        sibling = current_node[method](current_node)
         if not sibling then
           current_node = current_node:parent()
         end
@@ -449,7 +433,11 @@ function M.new(opts)
       current_node = sibling
     end
 
-    return treesitter_node_entry(current_node, true) or source_entry
+    local entry = treesitter_node_entry(current_node, true) or source_entry
+    if include_tokens and not forward then
+      return entry:reversed()
+    end
+    return entry
   end
 
   local function treesitter_sibling_edge_entry(source_entry, edge)
@@ -1063,7 +1051,14 @@ function M.new(opts)
     local source = current_selection()
     local count = count_override or vim.v.count1
     local selection = source:transform(function(source_entry)
-      return goto_capture_region_for_entry(object_name, source_entry, direction, count)
+      local target = goto_capture_region_for_entry(object_name, source_entry, direction, count)
+      if not state.extend_mode_active() or target == source_entry then
+        return target
+      end
+
+      local anchor = source_entry:anchor_cell()
+      local cursor = pos_before(target:end_cell(), anchor) and target:start_cell() or target:end_cell()
+      return span_from_cells(anchor, cursor)
     end)
 
     state.set_preview_selection(selection)
@@ -1120,16 +1115,26 @@ function M.new(opts)
     end
 
     local selection = current:transform(function(source_entry)
-      local node = selected_or_seed_treesitter_node(source_entry)
+      if source_entry:is_cursor() then
+        return source_entry
+      end
+      local node = selected_or_seed_treesitter_node(source_entry, true)
       local child = node and node:child(0) or nil
-      return treesitter_node_entry(child, true) or source_entry
+      local entry = treesitter_node_entry(child, true)
+      if not entry
+        or not pos_leq(source_entry:start_cell(), entry:start_cell())
+        or not pos_leq(entry:end_cell(), source_entry:end_cell())
+        or same_entry_range(source_entry, entry:start_cell(), entry:end_cell()) then
+        return source_entry
+      end
+      return entry_forward(source_entry) and entry or entry:reversed()
     end)
     state.set_preview_selection(selection)
   end
 
   function match.select_sibling(direction)
     state.set_preview_selection(current_selection():transform(function(source_entry)
-      return treesitter_sibling_entry(source_entry, direction, 1)
+      return treesitter_sibling_entry(source_entry, direction, 1, true)
     end))
   end
 
@@ -1151,7 +1156,7 @@ function M.new(opts)
     local source = current_selection()
     local selection = source:transform_iter(function(source_entry, source_index)
       local backward = pos_before(source_entry:cursor(), source_entry:anchor_cell())
-      local node = selected_or_seed_treesitter_node(source_entry)
+      local node = selected_or_seed_treesitter_node(source_entry, true)
       local parent = node and node:parent() or nil
       while parent and parent:child_count() <= 1 do
         parent = parent:parent()
@@ -1185,7 +1190,7 @@ function M.new(opts)
   function match.select_all_children()
     local selection = current_selection():transform_iter(function(source_entry)
       local backward = pos_before(source_entry:cursor(), source_entry:anchor_cell())
-      local node = selected_or_seed_treesitter_node(source_entry)
+      local node = selected_or_seed_treesitter_node(source_entry, true)
       local children = named_children(node)
       if #children == 0 then
         return { source_entry }
@@ -1407,21 +1412,17 @@ function M.new(opts)
     return found
   end
 
+  local function plain_region(open_pos, close_pos)
+    if open_pos and close_pos and pos_before(open_pos, close_pos) then
+      return { start_pos = open_pos, end_pos = close_pos }
+    end
+  end
+
   local function find_plain_explicit_region(ref, pair, count)
     local open, close = pair[1], pair[2]
     local open_pos = find_nth_open_pair(open, close, ref, count)
     local close_pos = find_nth_close_pair(open, close, ref, count)
-    if open_pos and close_pos and pos_before(open_pos, close_pos) then
-      return {
-        start_pos = open_pos,
-        end_pos = close_pos,
-        open_char = open,
-        close_char = close,
-        width = region_span({ start_pos = open_pos, end_pos = close_pos }),
-      }
-    end
-
-    return nil
+    return plain_region(open_pos, close_pos)
   end
 
   local function range_accepts_region(region, entry, allow_exact_current_region)
@@ -1449,21 +1450,6 @@ function M.new(opts)
     local anchor_char = grapheme_at_pos(entry:anchor_cell())
     local cursor_char = grapheme_at_pos(entry:cursor())
     return (anchor_char == open and cursor_char == close) or (anchor_char == close and cursor_char == open)
-  end
-
-  local function plain_region(open_pos, close_pos, open_char, close_char)
-    if not open_pos or not close_pos or not pos_before(open_pos, close_pos) then
-      return nil
-    end
-
-    local region = {
-      start_pos = open_pos,
-      end_pos = close_pos,
-      open_char = open_char,
-      close_char = close_char,
-    }
-    region.width = region_span(region)
-    return region
   end
 
   local function plain_maps(candidates)
@@ -1556,7 +1542,7 @@ function M.new(opts)
       end
 
       local open_pos = table.remove(stack)
-      local region = plain_region(open_pos, close_pos, open, current)
+      local region = plain_region(open_pos, close_pos)
       if region and range_accepts_region(region, entry, allow_exact_current_region) then
         return region
       end
@@ -1596,46 +1582,6 @@ function M.new(opts)
     return text
   end
 
-  pair_region_from_ts_node = function(node, char)
-    if not node or node:child_count() < 2 then
-      return nil
-    end
-
-    local open_node = node:child(0)
-    local close_node = node:child(node:child_count() - 1)
-    local open_char = single_char_text(open_node)
-    local close_char = single_char_text(close_node)
-    if not open_char or not close_char then
-      return nil
-    end
-
-    local valid = false
-    for _, candidate in ipairs(surround_pairs) do
-      if candidate[1] == open_char and candidate[2] == close_char then
-        valid = true
-        break
-      end
-    end
-
-    if not valid then
-      return nil
-    end
-
-    local pair = char and surround_pair(char) or nil
-    if pair and (pair[1] ~= open_char or pair[2] ~= close_char) then
-      return nil
-    end
-
-    local start_row, start_col, _, _ = open_node:start()
-    local end_row, end_col, _, _ = close_node:end_()
-    return {
-      start_pos = char_pos_from_byte_col0(start_row + 1, start_col),
-      end_pos = position.prev_pos(current_buffer(), char_pos_from_byte_col0(end_row + 1, end_col)),
-      open_char = open_char,
-      close_char = close_char,
-    }
-  end
-
   local function pair_for_char(ch)
     for _, candidate in ipairs(surround_pairs) do
       if candidate[1] == ch or candidate[2] == ch then
@@ -1646,26 +1592,94 @@ function M.new(opts)
     return nil
   end
 
-  local function region_from_ts_nodes(open_node, close_node)
-    local open_char = single_char_text(open_node)
-    local close_char = single_char_text(close_node)
-    if not open_char or not close_char then
+  local function delimiter_chars(open_node, close_node)
+    local opening = vim.treesitter.get_node_text(open_node, 0)
+    local closing = vim.treesitter.get_node_text(close_node, 0)
+    if not opening or not closing then
       return nil
     end
+    local open_type, close_type = open_node:type(), close_node:type()
 
-    local pair = pair_for_char(open_char)
-    if not pair or pair[1] ~= open_char or pair[2] ~= close_char then
-      return nil
+    -- The Lua grammar uses these token types for all long-bracket levels.
+    if open_type == "[[" and close_type == "]]" then
+      local equals = opening:match("^%[(=*)%[$")
+      if equals and closing == "]" .. equals .. "]" then
+        return "[", "]"
+      end
+    elseif open_type == "string_start" and close_type == "string_end" then
+      -- Python includes any literal prefix in the opening syntax token.
+      local quotes = opening:match("^[A-Za-z]*(['\"]+)$")
+      if quotes and closing == quotes then
+        return quotes:sub(1, 1), quotes:sub(1, 1)
+      end
+    elseif open_type == "${" and close_type == "}" and opening == "${" and closing == "}" then
+      return "{", "}"
+    elseif open_type == "''" and close_type == "''" and opening == "''" and closing == "''" then
+      return "'", "'"
+    elseif vim.fn.strchars(opening) == 1 and vim.fn.strchars(closing) == 1 then
+      return opening, closing
     end
+  end
 
-    local start_row, start_col, _, _ = open_node:start()
-    local end_row, end_col, _, _ = close_node:end_()
+  local function matches_delimiter_chars(char, open_char, close_char)
+    local pair = char and surround_pair(char) or pair_for_char(open_char)
+    return pair and pair[1] == open_char and pair[2] == close_char
+  end
+
+  local function region_from_delimiter_ranges(opening, closing)
     return {
-      start_pos = char_pos_from_byte_col0(start_row + 1, start_col),
-      end_pos = position.prev_pos(current_buffer(), char_pos_from_byte_col0(end_row + 1, end_col)),
-      open_char = open_char,
-      close_char = close_char,
+      start_pos = opening:start_cell(),
+      open_end_pos = opening:end_cell(),
+      close_start_pos = closing:start_cell(),
+      end_pos = closing:end_cell(),
     }
+  end
+
+  local function region_from_ts_nodes(open_node, close_node, char)
+    local open_char, close_char = delimiter_chars(open_node, close_node)
+    if matches_delimiter_chars(char, open_char, close_char) then
+      return region_from_delimiter_ranges(ts_node_range(open_node), ts_node_range(close_node))
+    end
+  end
+
+  local function rust_raw_string_region(node, char)
+    -- Rust exposes the content child but folds both delimiters into the
+    -- literal node. Recover their spans from the literal's actual boundaries.
+    local content = node:named_child(0)
+    if not content or content:type() ~= "string_content" or not matches_delimiter_chars(char, '"', '"') then
+      return nil
+    end
+
+    local start_row, start_col, end_row, end_col = node:range()
+    local opening, hashes = line_text(start_row + 1):sub(start_col + 1):match('^([bc]?r(#*)")')
+    if not opening then
+      return nil
+    end
+
+    local closing = '"' .. hashes
+    local after_open = start_col + #opening
+    local before_close = end_col - #closing
+    if before_close < 0 or (start_row == end_row and before_close < after_open)
+      or line_text(end_row + 1):sub(before_close + 1, end_col) ~= closing then
+      return nil
+    end
+
+    local buffer = current_buffer()
+    return region_from_delimiter_ranges(
+      range_module.from_byte_range(buffer, start_row, start_col, start_row, after_open),
+      range_module.from_byte_range(buffer, end_row, before_close, end_row, end_col)
+    )
+  end
+
+  pair_region_from_ts_node = function(node, char)
+    if node and node:type() == "raw_string_literal" then
+      return rust_raw_string_region(node, char)
+    end
+    if not node or node:child_count() < 2 then
+      return nil
+    end
+
+    return region_from_ts_nodes(node:child(0), node:child(node:child_count() - 1), char)
   end
 
   local function sibling_pair_region(node, char)
@@ -1720,6 +1734,28 @@ function M.new(opts)
     return nil
   end
 
+  local function enclosing_sibling_pair_region(node, char, entry, allow_exact)
+    -- A subscript has a receiver before its opening bracket. Its index node
+    -- can still be bracketed by siblings even though its parent is not.
+    local sibling = node:prev_sibling()
+    for _ = 1, 16 do
+      if not sibling then
+        break
+      end
+      if not sibling:named() then
+        local opening = single_char_text(sibling)
+        local pair = opening and pair_for_char(opening)
+        if pair and opening == pair[1] and pair[1] ~= pair[2] then
+          local region = sibling_pair_region(sibling, char)
+          if region and range_accepts_region(region, entry, allow_exact) then
+            return region
+          end
+        end
+      end
+      sibling = sibling:prev_sibling()
+    end
+  end
+
   -- Tree-sitter-backed pair discovery
 
   find_treesitter_seed_node = function(target_entry, tree, language_tree)
@@ -1757,16 +1793,29 @@ function M.new(opts)
       return nil
     end
 
-    local node = find_treesitter_seed_node(target_entry, context.tree, context.language_tree)
+    local cursor_range = entry_cursor_range(target_entry)
+    local node = context.language_tree:node_for_range(cursor_range)
+      or find_treesitter_seed_node(target_entry, context.tree, context.language_tree)
     if not node then
       return nil
     end
 
     local remaining = count
     local seen = {}
+    local pair = char and surround_pair(char)
+    local same_char = pair and pair[1] == pair[2]
+    local use_plain_fallback = true
 
     while node do
       local region = pair_region_from_ts_node(node, char) or sibling_pair_region(node, char)
+        or enclosing_sibling_pair_region(node, char, target_entry, allow_exact_current_region)
+      -- Scanning raw text after a counted lookup can pair quotes from
+      -- different literals or count bracket characters inside a long token.
+      if region and (same_char or not pos_equal(region.start_pos, region.open_end_pos)
+        or not pos_equal(region.close_start_pos, region.end_pos))
+        and region_contains_entry(region, target_entry) then
+        use_plain_fallback = false
+      end
       if region and range_accepts_region(region, target_entry, allow_exact_current_region) then
         local key = region_key(region)
         if not seen[key] then
@@ -1781,13 +1830,14 @@ function M.new(opts)
       node = node:parent()
     end
 
-    return nil
+    return nil, use_plain_fallback
   end
 
   local function resolve_treesitter_surround_region(target_entry, char, count, allow_exact_current_region)
-    local ok, region = pcall(find_surround_with_treesitter_for_target, target_entry, char, count, allow_exact_current_region)
+    local ok, region, use_plain_fallback =
+      pcall(find_surround_with_treesitter_for_target, target_entry, char, count, allow_exact_current_region)
     if ok then
-      return region
+      return region, use_plain_fallback
     end
 
     return nil
@@ -1801,17 +1851,7 @@ function M.new(opts)
     local left_pos = find_nth_prev_char(char, left_bound or ref_pos, count)
     local right_pos = find_nth_next_char(char, right_bound or ref_pos, count)
 
-    if left_pos and right_pos and pos_before(left_pos, right_pos) then
-      return {
-        start_pos = left_pos,
-        end_pos = right_pos,
-        open_char = char,
-        close_char = char,
-        width = region_span({ start_pos = left_pos, end_pos = right_pos }),
-      }
-    end
-
-    return nil
+    return plain_region(left_pos, right_pos)
   end
 
   local function resolve_plain_surround_region(target_entry, explicit_pair, count, allow_exact_current_region)
@@ -1833,13 +1873,14 @@ function M.new(opts)
     local allow_exact_current_region = opts and opts.allow_exact_current_region or false
     local count = opts and opts.count or vim.v.count1
     local explicit_pair = char and surround_pair(char) or nil
-    if explicit_pair and explicit_pair[1] == explicit_pair[2] then
-      return find_explicit_same_char(char, target_entry:cursor(), count)
+    local ts_region, use_plain_fallback =
+      resolve_treesitter_surround_region(target_entry, char, count, allow_exact_current_region)
+    if ts_region or use_plain_fallback == false then
+      return ts_region
     end
 
-    local ts_region = resolve_treesitter_surround_region(target_entry, char, count, allow_exact_current_region)
-    if ts_region then
-      return ts_region
+    if explicit_pair and explicit_pair[1] == explicit_pair[2] then
+      return find_explicit_same_char(char, target_entry:cursor(), count)
     end
 
     return resolve_plain_surround_region(target_entry, explicit_pair, count, allow_exact_current_region)
@@ -1924,8 +1965,8 @@ function M.new(opts)
     end
     for _, region in ipairs(regions) do
       local start_pos, end_pos = region_entry_positions(region)
-      local start_range = range_module.cursor_cell(current_buffer(), start_pos)
-      local end_range = range_module.cursor_cell(current_buffer(), end_pos)
+      local start_range = span_from_cells(start_pos, region.open_end_pos or start_pos)
+      local end_range = span_from_cells(region.close_start_pos or end_pos, end_pos)
       edit:replace(start_range, pair and pair[1] or "")
       edit:replace(end_range, pair and pair[2] or "")
     end
@@ -1949,50 +1990,12 @@ function M.new(opts)
     return current_selection()
   end
 
-  local function ambiguous_surround_char(entries, char)
-    if not char then
-      return false
-    end
-
-    local pair = surround_pair(char)
-    if pair[1] ~= pair[2] then
-      return false
-    end
-
-    for _, entry in ipairs(entries) do
-      local row, col = entry:cursor()[1], entry:cursor()[2]
-      local line = line_text(row)
-      if position.grapheme_at(line, col) == char then
-        return true
-      end
-    end
-
-    return false
-  end
-
-  local function validate_explicit_surround_char(entries, char)
-    if ambiguous_surround_char(entries, char) then
-      return nil, "Cursor on ambiguous surround pair"
-    end
-
-    return true, nil
-  end
-
   local function normalize_surround_char(char)
     if char == "m" then
       return nil
     end
 
     return char
-  end
-
-  local function collect_validated_surround_regions(entries, char)
-    local valid, err = validate_explicit_surround_char(entries, char)
-    if not valid then
-      return nil, err
-    end
-
-    return collect_surround_regions(entries, char)
   end
 
   -- Public commands
@@ -2041,7 +2044,7 @@ function M.new(opts)
       deletion = normalize_surround_char(deletion)
 
       local selection = current_preview_selection()
-      local regions, err = collect_validated_surround_regions(selection.ranges, deletion)
+      local regions, err = collect_surround_regions(selection.ranges, deletion)
       if not regions then
         echo_match_error(err)
         return
@@ -2062,7 +2065,7 @@ function M.new(opts)
     char = normalize_surround_char(char)
 
     local selection = surround_history_selection()
-    local regions, err = collect_validated_surround_regions(selection.ranges, char)
+    local regions, err = collect_surround_regions(selection.ranges, char)
     if not regions then
       echo_match_error(err)
       return
@@ -2083,7 +2086,7 @@ function M.new(opts)
       deletion = normalize_surround_char(deletion)
 
       local selection = current_preview_selection()
-      local regions, err = collect_validated_surround_regions(selection.ranges, deletion)
+      local regions, err = collect_surround_regions(selection.ranges, deletion)
       if not regions then
         echo_match_error(err)
         return
@@ -2109,7 +2112,7 @@ function M.new(opts)
     deletion = normalize_surround_char(deletion)
 
     local selection = surround_history_selection()
-    local regions, err = collect_validated_surround_regions(selection.ranges, deletion)
+    local regions, err = collect_surround_regions(selection.ranges, deletion)
     if not regions then
       echo_match_error(err)
       return
@@ -2179,12 +2182,11 @@ function M.new(opts)
       return region
     end
 
-    return {
-      start_pos = position.next_pos(current_buffer(), start_pos),
-      end_pos = position.prev_pos(current_buffer(), end_pos),
-      open_char = region.open_char,
-      close_char = region.close_char,
-    }
+    local first = position.next_pos(current_buffer(), region.open_end_pos or start_pos)
+    local last = position.prev_pos(current_buffer(), region.close_start_pos or end_pos)
+    if pos_leq(first, last) then
+      return { start_pos = first, end_pos = last }
+    end
   end
 
   function match.select_around_pair()
@@ -2199,11 +2201,12 @@ function M.new(opts)
     local region = find_surround_region_at_point(ref, nil)
     if region then
       local start_pos, end_pos = region_entry_positions(region)
-      if pos_equal(ref, end_pos) then
+      local close_start = region.close_start_pos or end_pos
+      if pos_leq(close_start, ref) then
         return start_pos
       end
 
-      return end_pos
+      return close_start
     end
 
     return ref

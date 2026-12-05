@@ -385,6 +385,132 @@ local cases = {
     end,
   },
   {
+    name = "explicit quotes use the parsed delimiters",
+    run = function()
+      local c = [[const char *label = "café ] (";]]
+      local opening = c:find('"', 1, true)
+      reset_case({ c }, "c", 1, opening - 1)
+      run_keys('ma"')
+      assert_equal(selection_texts(), { '"café ] ("' }, "ma should select the C string from its opening quote")
+      reset_case({ c }, "c", 1, c:find('"', opening + 1, true) - 1)
+      run_keys('mi"')
+      assert_equal(selection_texts(), { "café ] (" }, "mi should select the payload from the closing quote")
+
+      local lean = [[def close : Char := ']']]
+      reset_case({ lean }, "lean", 1, lean:find("'", 1, true) - 1)
+      run_keys("ma'")
+      assert_equal(selection_texts(), { "']'" }, "ma should select the Lean character literal from its opening quote")
+      run_keys("md'")
+      assert_equal(current_lines(), { "def close : Char := ]" }, "md should remove both parsed quotes")
+
+      reset_case({ 'const char *empty = "";' }, "c", 1, 20)
+      run_keys('mi"')
+      assert_equal(selection_texts(), {}, "mi should leave an empty literal unselected")
+
+      local lua = [[return f("first", "second", "third")]]
+      reset_case({ lua }, "lua", 1, lua:find("second", 1, true) - 1)
+      run_keys('2ma"')
+      assert_equal(selection_texts(), {}, "count two should stay put when there is only one enclosing string")
+    end,
+  },
+  {
+    name = "Lua long string brackets count and edit as whole tokens",
+    run = function()
+      local line = "local long = [=[ another ) } [ ]=]"
+      local cursor = line:find("[ ]", 1, true) - 1
+      reset_case({ line }, "lua", 1, cursor)
+      run_keys("2mdm")
+      assert_equal(current_lines(), { line }, "the decoy bracket inside the string should not count")
+      run_keys("mim")
+      assert_equal(selection_texts(), { " another ) } [ " }, "mim should exclude all characters of the delimiters")
+
+      reset_case({ line }, "lua", 1, cursor)
+      run_keys('mrm"')
+      assert_equal(current_lines(), { 'local long = " another ) } [ "' }, "mrm should replace the complete delimiter tokens")
+
+      local call = "return f([==[payload]==])"
+      reset_case({ call }, "lua", 1, call:find("payload", 1, true) - 1)
+      run_keys("2mdm")
+      assert_equal(current_lines(), { "return f[==[payload]==]" }, "count two should reach a real enclosing pair")
+    end,
+  },
+  {
+    name = "subscript delimiter matching stays inside the relevant scope",
+    run = function()
+      local lua = "return (values[2])[1]"
+      reset_case({ lua }, "lua", 1, lua:find("values", 1, true) - 1)
+      run_keys("mm")
+      assert_equal(vim.api.nvim_win_get_cursor(0), { 1, lua:find(")", 1, true) - 1 },
+        "mm should reach the enclosing parenthesis from the receiver")
+
+      reset_case({ lua }, "lua", 1, lua:find("2", 1, true) - 1)
+      run_keys("mm")
+      assert_equal(vim.api.nvim_win_get_cursor(0), { 1, lua:find("]", 1, true) - 1 },
+        "mm should reach the index bracket from inside the index")
+
+      local ts = "function pick() { return (values[1][0] + 2); }"
+      reset_case({ ts }, "typescript", 1, ts:find("0", 1, true) - 1)
+      run_keys("mrm'")
+      assert_equal(current_lines(), { "function pick() { return (values[1]'0' + 2); }" },
+        "mrm should replace the index brackets")
+    end,
+  },
+  {
+    name = "parsed composite delimiters behave the same from either endpoint",
+    run = function()
+      local cases = {
+        { "nix", [[let label = "value"; in '']], "${", "label", "}", "''" },
+        { "nix", "let notes = ", "''", "hello [ }", "''", "; in notes" },
+        { "python", "notes = ", '"""', "hello [ }", '"""', "" },
+        { "rust", "let raw = ", 'r##"', ' [ } "# café ', '"##', ";" },
+      }
+      for _, case in ipairs(cases) do
+        local filetype, prefix, opening, content, closing, suffix = unpack(case)
+        local line = prefix .. opening .. content .. closing .. suffix
+        local first = #prefix
+        local last = first + #opening + #content
+        for _, cursor in ipairs({ first, last }) do
+          reset_case({ line }, filetype, 1, cursor)
+          run_keys("mm")
+          assert_equal(vim.api.nvim_win_get_cursor(0), { 1, cursor == first and last or first },
+            filetype .. " mm should land at the start of the opposite delimiter")
+          run_keys("mim")
+          assert_equal(selection_texts(), { content }, filetype .. " mim should select only the complete payload")
+
+          reset_case({ line }, filetype, 1, cursor)
+          run_keys("mdm")
+          assert_equal(current_lines(), { prefix .. content .. suffix },
+            filetype .. " mdm should remove both complete delimiters")
+
+          reset_case({ line }, filetype, 1, cursor)
+          run_keys("mrm[")
+          assert_equal(current_lines(), { prefix .. "[" .. content .. "]" .. suffix },
+            filetype .. " mrm should replace both complete delimiters")
+        end
+      end
+    end,
+  },
+  {
+    name = "Typst math dollars and comment navigation use syntax",
+    run = function()
+      local line = "Inline math $ (a + b) / c $."
+      local opening = line:find("$", 1, true)
+      local closing = line:find("$", opening + 1, true)
+      reset_case({ line }, "typst", 1, opening - 1)
+      run_keys("mm")
+      assert_equal(vim.api.nvim_win_get_cursor(0), { 1, closing - 1 }, "mm should reach the closing math delimiter")
+      run_keys("ma$")
+      assert_equal(selection_texts(), { "$ (a + b) / c $" }, "ma should select the whole math region")
+
+      reset_case({ '#let title = "hello"', "// A comment", "#title" }, "typst", 1, 14)
+      run_keys("]c")
+      assert_equal(selection_texts(), { "// A comment" }, "]c should select the next Typst comment")
+      reset_case({ '#let title = "hello"', "// A comment", "#title" }, "typst", 3, 2)
+      run_keys("[c")
+      assert_equal(selection_texts(), { "// A comment" }, "[c should select the previous Typst comment")
+    end,
+  },
+  {
     name = "mim no-op without surrounding pair",
     run = function()
       reset_case({ "some text here" }, "text", 1, 7)
@@ -631,6 +757,26 @@ local cases = {
     end,
   },
   {
+    name = "comment navigation in select mode moves the cursor and retains the anchor",
+    run = function()
+      local lines = { "local item = 1", "-- nearest", "local item = 2", "-- other" }
+      reset_case(lines, "lua", 1, 6)
+      run_keys("v]c")
+      assert_equal(selection_texts(), { "item = 1\n-- nearest" }, "]c should extend to the end of the comment")
+      run_keys("]c")
+      assert_equal(selection_texts(), { "item = 1\n-- nearest\nlocal item = 2\n-- other" },
+        "repeated ]c should keep the original anchor")
+      run_keys("[c")
+      assert_equal(selection_texts(), { "item = 1\n-- nearest" },
+        "[c should move back to the previous comment without moving the anchor")
+
+      reset_case(lines, "lua", 3, 2)
+      run_keys("v[c")
+      assert_equal(selection_texts(), { "-- nearest\nloc" }, "[c should extend backward to the start of the comment")
+      assert_equal(vim.api.nvim_win_get_cursor(0), { 2, 0 }, "the backward motion should leave the cursor on the comment")
+    end,
+  },
+  {
     name = "maT and miT use test textobject",
     run = function()
       reset_case({
@@ -805,18 +951,25 @@ local cases = {
     end,
   },
   {
-    name = "ts sibling bracket match",
+    name = "mm matches pattern arguments and their enclosing match block",
     run = function()
-      reset_case({
+      local lines = {
         "fn foo(bar: Option<usize>) -> usize {",
         "    match bar {",
         "        Some(bar) => bar,",
         "        None => 42,",
         "    }",
         "}",
-      }, "rust", 3, 13)
+      }
+      reset_case(lines, "rust", 3, 13)
+      run_keys("mm")
+      assert_equal(vim.api.nvim_win_get_cursor(0), { 3, 16 }, "mm inside Some(bar) should reach the argument's closing paren")
+      run_keys("mm")
+      assert_equal(vim.api.nvim_win_get_cursor(0), { 3, 12 }, "mm should jump back to the argument's opening paren")
+
+      reset_case(lines, "rust", 3, 8)
       run_keys({ "mm", "mm" })
-      assert_equal(vim.api.nvim_win_get_cursor(0), { 2, 14 }, "ts sibling walk should climb to the enclosing match brace")
+      assert_equal(vim.api.nvim_win_get_cursor(0), { 2, 14 }, "mm from Some should find the enclosing match brace")
     end,
   },
   {

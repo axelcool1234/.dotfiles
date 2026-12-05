@@ -410,7 +410,7 @@ local cases = {
     end,
   },
   {
-    name = "syntax child sibling and boundary selections follow Helix traversal",
+    name = "syntax children are named and sibling traversal includes punctuation",
     run = function()
       reset_case({ "return foo(bar, baz)" }, 1, 11)
       start_treesitter("lua")
@@ -420,7 +420,15 @@ local cases = {
       reset_case({ "return foo(bar, baz)" }, 1, 11)
       start_treesitter("lua")
       helix.select_treesitter_sibling("forward")
-      assert_equal(selection_texts(), { "baz" }, "alt-n should select the next syntax sibling")
+      assert_equal(selection_texts(), { "," }, "alt-n should select the next syntax token")
+      helix.select_treesitter_sibling("forward")
+      assert_equal(selection_texts(), { "baz" }, "alt-n should continue to the next argument")
+      helix.select_treesitter_sibling("backward")
+      assert_equal(selection_texts(), { "," }, "alt-p should select the preceding syntax token")
+      helix.select_all_treesitter_children()
+      assert_equal(selection_texts(), { "," }, "alt-I on the comma should stay on the leaf token")
+      helix.select_all_treesitter_siblings()
+      assert_equal(selection_texts(), { "bar", "baz" }, "alt-a on the comma should select the named arguments")
 
       reset_case({ "return foo(bar, baz)" }, 1, 7)
       start_treesitter("lua")
@@ -443,6 +451,32 @@ local cases = {
       assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 10 }, "alt-b should move to the current syntax node start")
       helix.move_parent_node_boundary("start")
       assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 7 }, "repeated alt-b should climb to an earlier parent start")
+    end,
+  },
+  {
+    name = "shrink stays inside the selection and boundaries use the whole selection",
+    run = function()
+      reset_case({ 'notes = r"""payload"""' }, 1, 8)
+      start_treesitter("python")
+      helix.shrink_selection()
+      assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 8 }, "alt-i at a cursor should stay on that cell")
+
+      reset_case({ "return foo(alpha + beta * gamma)" }, 1, 11)
+      start_treesitter("lua")
+      helix.toggle_select_mode()
+      feed("9l")
+      local part = selection_texts()
+      helix.shrink_selection()
+      assert_equal(selection_texts(), { "alpha" }, "alt-i should shrink to a child wholly inside the selection")
+      assert_equal(part, { "alpha + be" }, "the original selection should straddle two children")
+
+      reset_case({ "return foo(alpha + beta * gamma)" }, 1, 11)
+      start_treesitter("lua")
+      helix.toggle_select_mode()
+      feed("9l")
+      helix.move_parent_node_boundary("end")
+      assert_equal(selection_texts(), { "alpha + beta * gamma)" },
+        "alt-e should use the enclosing syntax node for the whole selection")
     end,
   },
   {

@@ -132,6 +132,19 @@ behavior around the inserted delimiters. For clone commands such as `C` or
 preserve each range's preferred display column across short or wide-character
 lines.
 
+Prefer the innermost pair containing the cursor for syntax-backed matching.
+In Lua's `(values[2])[1]`, `mm` from `values` goes to the enclosing `)`.
+`mm` also pairs the dollars of a parsed Typst math expression. Tree-sitter
+can disambiguate explicit same-character pairs from either delimiter. Match
+and edit whole delimiter tokens in Lua long strings, Python strings, Rust
+raw strings, and Nix interpolations and indented strings. Count each pair
+once, including when surrounded by another pair.
+
+`<A-n>` and `<A-p>` include punctuation in syntax sibling selection.
+`]z` and `[z` navigate named siblings. Use the entire current selection to
+find its syntax node for sibling, child, and parent boundary commands.
+In Select mode, textobject navigation extends from the current anchor.
+
 ## Validation
 
 Use the real Nix-built wrapper where practical:
@@ -198,19 +211,65 @@ reports a reduced JSON fixture on the first difference.
 
 ```bash
 neovim_out=$(nix build --no-link --print-out-paths .#neovim)
-nix shell nixpkgs#python3 -c python3 wrappers/neovim/tests/differential/fuzz.py \
+nix shell nixpkgs#python3 -c python3 -B wrappers/neovim/tests/differential/fuzz.py \
   --nvim "$neovim_out/bin/nvim" --helix-config /path/to/config.toml --seed 42 --start all
 ```
 
-Use `--family` to focus on `word`, `find`, `lines`, or `vertical`. Save the
-JSON after `Replay:` to a file and pass it with `--replay` to reproduce the same
-case. Check the starting state and local preferences before turning a reduced
-case into a regression test.
+Use `--family` to focus on `word`, `find`, `lines`, `vertical`, `brackets`, or
+`treesitter`. The bracket family covers `mm`, `mim`, `mam`, explicit pairs
+including quotes and dollars, `mdm`, and `mrm` with a replacement character.
+The Tree-sitter family covers syntax selection, siblings, parent boundaries,
+direct textobject selection, and `[`/`]` textobject navigation. Use
+`--keep-going` to report all sampled
+differences. Save the JSON after `Replay:` to a file and pass it with
+`--replay` to reproduce the case. Discuss bracket differences with the user
+before changing behavior. Check the existing expectations in
+`wrappers/neovim/tests/match.lua` and record the starting cursor, keys, and
+result in each editor.
+
+Use `--family endpoints --language LANGUAGE` for bracket boundary bugs.
+Each trial starts on the opening and closing tokens of the same known pair
+with the same command. Check both replays even when one endpoint works.
+The runner checks the expected cursor, selection span, or delimiter edit
+against each editor independently, so it can report a shared mistake.
+Endpoint replays store the byte spans of both tokens. `--cases` counts paired
+trials in this family, so each trial runs two comparisons.
 
 `--start all` tries the same fixture and motions from a fresh cursor, after
 typing with an active selection retained, and with two selections and a
 chosen primary. Use `--start typed` or `--start multi` to focus on one setup.
 The runner checks the setup before testing the motions.
+
+Use `--language` with `c`, `cpp`, `lua`, `typescript`, `typst`, `lean`,
+`python`, `rust`, or `nix` to synthesize source files. Repeat `--language`
+to rotate through languages in one run or `--file PATH` to sample existing
+UTF-8 source files.
+The runner copies the file bytes and basename into a scratch workspace and
+verifies that both editors loaded a parser. Source runs cover the six regular,
+Tree-sitter, and bracket families by default. Give each language at least six
+cases to cover every family. Source replays preserve the file and starting UTF-8 byte
+offset while minimizing the key sequence. Use `HELIX_RUNTIME` with the Helix
+runtime in the Nix store reported by `hx --health`.
+
+```bash
+nix shell nixpkgs#python3 nixpkgs#tinymist -c env HELIX_RUNTIME=/path/to/helix-runtime \
+  python3 -B wrappers/neovim/tests/differential/fuzz.py \
+  --nvim "$neovim_out/bin/nvim" --helix-config /path/to/config.toml \
+  --language typst --family brackets --lsp --seed 42 --keep-going
+```
+
+`--lsp` waits for an initialized server in each editor before replaying keys.
+Use `nixpkgs#clang-tools` for C and C++, `nixpkgs#lua-language-server` for Lua,
+`nixpkgs#typescript-language-server` for TypeScript, and `nixpkgs#tinymist`
+for Typst. Use `nixpkgs#ty` for Python, `nixpkgs#nil` for Nix, and
+`nixpkgs#rust-analyzer`, `nixpkgs#cargo`, and `nixpkgs#rustc` for Rust.
+For Lean, expose `lake` on PATH and set `ELAN_TOOLCHAIN` to an
+installed toolchain when using Elan. Both replay adapters suppress Lean
+infoview auto-opening so opening the split cannot reset a tested mode.
+Source project files run in the scratch workspace with minimal project
+markers, so imported modules and project settings may differ from the
+original workspace. The Helix integration binary needs `--at-byte` and
+`--wait-lsp` for these runs.
 
 When useful, port behavioral cases from:
 
