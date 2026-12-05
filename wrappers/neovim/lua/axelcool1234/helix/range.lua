@@ -152,11 +152,13 @@ function Range:merge(other, prefer_self)
   local from = position.compare_boundaries(self:from(), other:from()) <= 0 and self:from() or other:from()
   local to = position.compare_boundaries(self:to(), other:to()) >= 0 and self:to() or other:to()
   local source = prefer_self and self or other
-  local backward = source:direction() < 0
+  local backward = self:direction() < 0 and other:direction() < 0
   local merged = backward and M.from_boundaries(buffer_for(self), to, from) or M.from_boundaries(buffer_for(self), from, to)
   merged.kind = self.kind == "cursor" and other.kind == "cursor" and "cursor" or "selection"
   merged.goal_display_col = source.goal_display_col
-  merged.visual_cursor = source.visual_cursor and copy_cell(source.visual_cursor) or nil
+  if source.visual_cursor and (backward or source:direction() >= 0) then
+    merged.visual_cursor = copy_cell(source.visual_cursor)
+  end
   return merged
 end
 

@@ -322,6 +322,126 @@ local cases = {
     end,
   },
   {
+    name = "vertical movement reaches the empty row after a final newline",
+    run = function()
+      with_text_file("word\n", function()
+        feed("llj")
+        assert_equal(helix.primary_range():cursor(), { 2, 1 }, "j should reach the empty EOF row")
+        assert_equal(selection_texts(), { "" }, "EOF should be an empty cursor position")
+        feed("k")
+        assert_equal(helix.primary_range():cursor(), { 1, 3 }, "k should restore the previous column")
+      end)
+      with_text_file("r\n\n", function()
+        feed("2jd")
+        assert_equal(current_lines(), { "r", "" }, "d at the empty EOF position should leave the buffer alone")
+        assert_equal(vim.bo.endofline, true, "moving past the final newline should keep the file terminated")
+      end)
+      with_text_file("r\n", function()
+        feed("vj")
+        assert_equal(helix.primary_range():cursor(), { 1, 1 }, "select-mode j should retain its range at EOF")
+        feed("v")
+      end)
+      with_text_file("r", function()
+        feed("j")
+        assert_equal(helix.primary_range():cursor(), { 1, 1 }, "an unterminated file has no empty EOF row")
+      end)
+    end,
+  },
+  {
+    name = "C can clone to the EOF row after a final newline",
+    run = function()
+      with_text_file("\n", function()
+        feed("C")
+        assert_equal(selection_texts(), { "\n", "" }, "C should keep the newline and add an empty EOF cursor")
+        assert_equal(helix.current_selection().primary_index, 2, "the clone at EOF should become primary")
+        assert_equal(helix.primary_range():cursor(), { 2, 1 }, "the new cursor should be after the final newline")
+      end)
+      with_text_file("ab\n", function()
+        feed("lC")
+        assert_equal(helix.current_selection():len(), 1, "the EOF row should support only its first column")
+      end)
+    end,
+  },
+  {
+    name = "backward word motions face backward at the start of the file",
+    run = function()
+      for _, key in ipairs({ "b", "B" }) do
+        with_text_file("b\nc\n", function()
+          feed(key)
+          assert_equal(helix.primary_range():direction(), -1, "the first grapheme should become a backward selection")
+          feed(key .. "2xd")
+          assert_equal(current_lines(), { "c" }, "x should follow the direction left by the backward word motion")
+        end)
+      end
+    end,
+  },
+  {
+    name = "Alt-semicolon reverses cursor selections",
+    run = function()
+      with_text_file("é\nb\n", function()
+        feed("<M-;>")
+        assert_equal(selection_texts(), { "é" }, "flipping should retain the complete grapheme")
+        assert_equal(helix.primary_range():direction(), -1, "a fresh cursor should face backward")
+        assert_equal(helix.primary_range():cursor(), { 1, 1 }, "flipping one grapheme should keep the cursor in place")
+        feed("<A-S-;>")
+        assert_equal(helix.primary_range():direction(), 1, "ensure-forward should turn a backward cursor selection")
+        feed("<M-;>2xd")
+        assert_equal(current_lines(), { "b" }, "line extension should follow the flipped direction")
+      end)
+      with_text_file("a\nb\n", function()
+        feed("Cv<M-;>")
+        local selection = helix.current_selection()
+        assert_equal(selection.primary_index, 2, "flipping should keep the same primary selection")
+        assert_equal(vim.g.helix_mode_label, "SELECT", "flipping should keep select mode")
+        for _, range in ipairs(selection.ranges) do
+          assert_equal(range:direction(), -1, "every cursor selection should face backward")
+        end
+        feed("<M-;>v")
+        assert_equal(helix.primary_range():direction(), 1, "flipping twice should restore the original direction")
+      end)
+      with_text_file("\n", function()
+        feed("C<M-;>")
+        local selection = helix.current_selection()
+        assert_equal(selection.ranges[1]:direction(), -1, "a newline cursor should face backward")
+        assert_equal(selection:primary():is_empty(), true, "the EOF cursor should stay empty")
+        assert_equal(selection:primary():cursor(), { 2, 1 }, "the EOF cursor should stay at EOF")
+      end)
+    end,
+  },
+  {
+    name = "find and till preserve selections that miss the target",
+    run = function()
+      with_text_file("!é\np", function()
+        feed("C<M-;>")
+        local missed = helix.current_selection().ranges[1]
+        feed("Fé")
+        local selection = helix.current_selection()
+        assert_equal(selection.ranges[1], missed, "the missed find should keep its original range and direction")
+        assert_equal(selection.primary_index, 2, "the successful primary should stay primary")
+        assert_equal(selection:primary():text(), "é\np", "the successful find should select through its target")
+      end)
+
+      with_text_file("aXYz\npqrs\n", function()
+        feed("vlC<M-;>")
+        local missed = helix.primary_range()
+        feed("tz")
+        local selection = helix.current_selection()
+        assert_equal(selection:primary(), missed, "the missed till should preserve the existing primary span")
+        assert_equal(selection.ranges[1]:text(), "XY", "the successful till should extend up to the target")
+        assert_equal(vim.g.helix_mode_label, "SELECT", "the till should keep select mode")
+        feed("v")
+      end)
+
+      with_text_file("beaa\na", function()
+        feed("CTa3ta")
+        local selection = helix.current_selection()
+        assert_equal(selection:texts(), { "beaa\na" }, "overlapping find results should merge")
+        assert_equal(selection:primary():direction(), 1, "a forward result and a backward miss should merge forward")
+        feed("h")
+      end)
+    end,
+  },
+  {
     name = "find and till motions treat return as the newline cell",
     run = function()
       reset_case({ "hello", "world" })

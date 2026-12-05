@@ -66,6 +66,9 @@ Newline is a first-class selectable cell, including the terminal LF when
 logical row beyond the physical buffer. Use `boundary_to_extmark()` to track
 that boundary and `boundary_to_byte()` for physical text APIs. The same
 logical range supplies its newline to yanks and transactions.
+Use `logical_line_count()` for motions or selection cloning that can reach
+the empty EOF row. The Neovim window cursor projects that position onto the
+end of the last physical line.
 
 ## Implementation Rules
 
@@ -196,13 +199,18 @@ reports a reduced JSON fixture on the first difference.
 ```bash
 neovim_out=$(nix build --no-link --print-out-paths .#neovim)
 nix shell nixpkgs#python3 -c python3 wrappers/neovim/tests/differential/fuzz.py \
-  --nvim "$neovim_out/bin/nvim" --helix-config /path/to/config.toml --seed 42
+  --nvim "$neovim_out/bin/nvim" --helix-config /path/to/config.toml --seed 42 --start all
 ```
 
 Use `--family` to focus on `word`, `find`, `lines`, or `vertical`. Save the
 JSON after `Replay:` to a file and pass it with `--replay` to reproduce the same
 case. Check the starting state and local preferences before turning a reduced
 case into a regression test.
+
+`--start all` tries the same fixture and motions from a fresh cursor, after
+typing with an active selection retained, and with two selections and a
+chosen primary. Use `--start typed` or `--start multi` to focus on one setup.
+The runner checks the setup before testing the motions.
 
 When useful, port behavioral cases from:
 

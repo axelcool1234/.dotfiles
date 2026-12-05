@@ -7,9 +7,20 @@ local buffer = vim.api.nvim_get_current_buf()
 
 -- Match the cursor used by Helix when no file position was specified.
 vim.api.nvim_win_set_cursor(0, { 1, 0 })
-local keys = vim.api.nvim_replace_termcodes(arg[1], true, false, true)
+local function feed(keys)
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(keys, true, false, true), "xt", false)
+end
+
 vim.v.errmsg = ""
-vim.api.nvim_feedkeys(keys, "xt", false)
+if arg[1] ~= "" then
+  feed(arg[1])
+end
+if arg[3] == "typed" then
+  assert(helix.preview_selection(), "typing should leave an active selection before the motions")
+end
+if arg[2] ~= "" then
+  feed(arg[2])
+end
 assert(vim.v.errmsg == "", vim.v.errmsg)
 
 local text = table.concat(vim.api.nvim_buf_get_lines(buffer, 0, -1, false), "\n")

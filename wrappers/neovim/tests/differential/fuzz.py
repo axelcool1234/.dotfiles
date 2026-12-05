@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import random
 import shutil
+from string import ascii_letters
 import subprocess
 import sys
 import tempfile
@@ -21,21 +22,50 @@ MOTIONS = {
 SELECTION_ACTIONS = ("v", "<A-;>", ";")
 FRAGMENTS = ("alpha", "b", "a_b", "éclair", "é", "∀", "パー", "👩‍💻", "...")
 SEPARATORS = (" ", "  ", "\t", ".!", "-", "")
+STARTS = ("fresh", "typed", "multi")
 
 
 @dataclass(frozen=True)
 class Case:
     text: str
     actions: tuple[str, ...]
+    start: str = "fresh"
+    primary_index: int = 0
 
 
-def generate(rng, family):
+def can_type_start(text):
+    return len(text) >= 2 and text[0] in ascii_letters
+
+
+def has_two_physical_lines(text):
+    return "\n" in text.removesuffix("\n")
+
+
+def starting_fixture(case):
+    if case.start == "fresh":
+        return case.text, ""
+    if case.start == "typed" and can_type_start(case.text):
+        return case.text[1:], "i" + case.text[0] + "<esc>gg"
+    if case.start == "multi" and has_two_physical_lines(case.text):
+        # C makes the lower cursor primary. Rotate once to use the upper one.
+        return case.text, "C" if case.primary_index == 1 else "C)"
+    return None
+
+
+def generate(rng, family, starts):
     lines = []
     for _ in range(rng.randint(1, 5)):
         fragments = rng.choices(FRAGMENTS, k=rng.randint(0, 4))
         line = rng.choice(("", "", " ", "\t")) + rng.choice(SEPARATORS).join(fragments)
         lines.append(line + rng.choice(("", "", " ", "...")))
     text = "\n".join(lines) + rng.choice(("", "\n"))
+    if "typed" in starts and not can_type_start(text):
+        text = "a " + text
+    if "multi" in starts and not has_two_physical_lines(text):
+        if text.endswith("\n"):
+            text += "b\n"
+        else:
+            text += "\nb"
     actions = []
     for _ in range(rng.randint(1, 5)):
         if rng.randrange(4) == 0:
@@ -49,6 +79,15 @@ def generate(rng, family):
     if rng.randrange(6) == 0:
         actions.append("d")
     return Case(text, tuple(actions))
+
+
+def generate_cases(rng, families, starts, count):
+    for index in range(count):
+        family = families[index % len(families)]
+        case = generate(rng, family, starts)
+        for start in starts:
+            primary = rng.randrange(2) if start == "multi" else 0
+            yield family, replace(case, start=start, primary_index=primary)
 
 
 def executable(path):
@@ -84,29 +123,52 @@ def differences(case, helix, neovim):
     return tuple(fields)
 
 
-def compare(case, options, directory):
+def nvim_notation(keys):
+    return keys.replace("<ret>", "<CR>").replace("<A-;>", "<M-;>")
+
+
+def run_editors(case, options, directory):
+    text, setup = starting_fixture(case)
     fixture = directory / "fixture.txt"
-    fixture.write_bytes(case.text.encode("utf-8"))
+    fixture.write_bytes(text.encode("utf-8"))
     keys = "".join(case.actions)
     helix = snapshot(
         [
             options.helix,
             "--config", options.helix_config,
             "--log", str(directory / "helix.log"),
-            "--keys", keys,
+            "--keys", setup + keys,
             str(fixture),
         ],
         directory,
     )
-    nvim_keys = keys.replace("<ret>", "<CR>").replace("<A-;>", "<M-;>")
     neovim = snapshot(
         [
             options.nvim, "--headless", "-n", "-i", "NONE",
             str(fixture), "-l", str(Path(__file__).with_name("snapshot.lua").resolve()),
-            nvim_keys,
+            nvim_notation(setup), nvim_notation(keys), case.start,
         ],
         directory,
     )
+    return helix, neovim
+
+
+def compare(case, options, directory):
+    if case.start != "fresh":
+        # Verify the shared starting selection before judging the tested keys.
+        setup = replace(case, actions=())
+        helix, neovim = run_editors(setup, options, directory)
+        mismatch = differences(setup, helix, neovim)
+        if mismatch:
+            return tuple(f"setup {field}" for field in mismatch), helix, neovim
+        if case.start == "multi" and (
+            len(helix["ranges"]) != 2 or helix["primary_index"] != case.primary_index
+        ):
+            raise ValueError("Multi-cursor setup did not create two ranges with the requested primary")
+        if not case.actions:
+            return (), helix, neovim
+
+    helix, neovim = run_editors(case, options, directory)
     return differences(case, helix, neovim), helix, neovim
 
 
@@ -163,6 +225,7 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--cases", type=int, default=32)
     parser.add_argument("--family", choices=MOTIONS)
+    parser.add_argument("--start", choices=(*STARTS, "all"), default="fresh")
     parser.add_argument("--replay", type=Path, help="JSON object with text and actions from a previous failure")
     options = parser.parse_args()
     if options.cases < 1:
@@ -173,7 +236,8 @@ def main():
 
     rng = random.Random(options.seed)
     families = (options.family,) if options.family else tuple(MOTIONS)
-    cases = (generate(rng, families[i % len(families)]) for i in range(options.cases))
+    starts = STARTS if options.start == "all" else (options.start,)
+    cases = generate_cases(rng, families, starts, options.cases)
     if options.replay:
         saved = json.loads(options.replay.read_text(encoding="utf-8"))
         if (
@@ -183,18 +247,28 @@ def main():
             or not all(isinstance(action, str) and action for action in saved["actions"])
         ):
             raise ValueError("Replay JSON requires a text string and an array of key actions")
-        cases = iter((Case(saved["text"], tuple(saved["actions"])),))
+        case = Case(
+            saved["text"], tuple(saved["actions"]), saved.get("start", "fresh"),
+            saved.get("primary_index", 0),
+        )
+        if starting_fixture(case) is None or case.primary_index not in (0, 1):
+            raise ValueError("Replay fixture cannot produce the requested starting state")
+        cases = iter((("replay", case),))
 
     with tempfile.TemporaryDirectory(prefix="helix-replay-") as path:
         directory = Path(path)
-        for index, case in enumerate(cases, 1):
+        for index, (family, case) in enumerate(cases, 1):
             mismatch, helix, neovim = compare(case, options, directory)
             if not mismatch:
                 continue
             if not options.replay:
-                print(f"Seed {options.seed}, case {index}, family {families[(index - 1) % len(families)]}")
+                print(f"Seed {options.seed}, case {index}, family {family}, start {case.start}")
                 print("Generated:", json.dumps(asdict(case), ensure_ascii=False))
-                minimal = minimize(case, lambda candidate: compare(candidate, options, directory)[0] == mismatch)
+
+                def retains_mismatch(candidate):
+                    return starting_fixture(candidate) is not None and compare(candidate, options, directory)[0] == mismatch
+
+                minimal = minimize(case, retains_mismatch)
                 replayed, left, right = compare(minimal, options, directory)
                 if replayed == mismatch:
                     case, helix, neovim = minimal, left, right
@@ -207,7 +281,7 @@ def main():
     if options.replay:
         print("Replay matched")
     else:
-        print(f"All {options.cases} cases matched (seed {options.seed})")
+        print(f"All {options.cases * len(starts)} cases matched (seed {options.seed})")
     return 0
 
 

@@ -1578,7 +1578,7 @@ local function clone_entry_to_supported_line(entry, delta, preferred_cursor_col)
   local cursor_row_delta = delta > 0 and 1 or -1
   local row_offset = entry:anchor_cell()[1] - entry:cursor()[1]
   local target_cursor_row = entry:cursor()[1] + delta
-  local last_row = position.line_count(current_buffer())
+  local last_row = position.logical_line_count(current_buffer())
 
   if entry_is_point(entry) then
     local preferred_display_col = preferred_cursor_col or position.display_col(current_buffer(), entry:cursor())
@@ -3011,6 +3011,8 @@ function M.current_selection()
   return state.current_selection()
 end
 
+M.preview_selection = current_preview_selection
+
 function M.primary_range()
   return current_selection():primary()
 end
@@ -3245,19 +3247,18 @@ function M.keep_primary_selection_or_cursor()
 end
 
 function M.flip_selection_direction()
-  if not state.preview_active() then
-    return
-  end
-
-  set_preview_selection(current_preview_selection():transform(function(entry)
-    return entry:reversed()
+  set_preview_selection(current_selection():transform(function(entry)
+    if entry:is_empty() then
+      return entry
+    end
+    return entry:as_selection():reversed()
   end))
 end
 
 function M.ensure_forward_selection_direction()
   local source = current_selection()
   local forward = source:transform(function(entry)
-    if entry:anchor_cell()[1] > entry:cursor()[1] or (entry:anchor_cell()[1] == entry:cursor()[1] and entry:anchor_cell()[2] > entry:cursor()[2]) then
+    if entry:direction() < 0 then
       return entry:reversed()
     end
     return entry

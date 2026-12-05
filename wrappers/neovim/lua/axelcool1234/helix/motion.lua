@@ -112,8 +112,12 @@ local function find_char_target(buffer, start_pos, char, opts)
   return pos
 end
 
+local function is_backward_word_motion(target)
+  return target == "prev_word_start" or target == "prev_long_word_start"
+end
+
 local function word_motion_bounds(buffer, target, count, start_pos)
-  local backward = target == "prev_word_start" or target == "prev_long_word_start"
+  local backward = is_backward_word_motion(target)
   local next_start = target == "next_word_start" or target == "next_long_word_start"
   local long = target:find("_long_", 1, true) ~= nil
   local step = backward and position.prev_pos or position.next_pos
@@ -189,6 +193,59 @@ function M.new(opts)
 
   local function cursor_cell(cell)
     return range_module.cursor_cell(vim.api.nvim_get_current_buf(), cell)
+  end
+
+  local function move_visual_with_eof(buffer, source, keys, count, extend)
+    local last = position.line_count(buffer)
+    local cursor = source:cursor()
+    local preferred = source.goal_display_col
+    if cursor[1] > last then
+      if keys == "gj" then
+        return cursor, preferred
+      end
+      local start_col = 1
+      if vim.wo.wrap then
+        state_module.move_cursor_to_pos({ last, cursor_max_column(buffer, last) })
+        vim.cmd("normal! g0")
+        start_col = position.display_col(buffer, state_module.current_pos_1indexed())
+      end
+      local col = position.grapheme_col_at_display_col(buffer, last, start_col + (preferred or 1) - 1)
+      state_module.move_cursor_to_pos({ last, col })
+      if count > 1 then
+        run_normal_motion(keys, count - 1)
+      end
+      return state_module.current_pos_1indexed(), preferred
+    end
+
+    if not pos_equal(cursor, state_module.current_pos_1indexed()) then
+      state_module.move_cursor_to_pos(cursor)
+    end
+    if keys == "gk" then
+      run_normal_motion(keys, count)
+      return state_module.current_pos_1indexed()
+    end
+
+    -- Let Neovim traverse any wrapped screen lines before probing the last
+    -- step. A blocked step at the bottom can move to Helix's logical EOF.
+    if count > 1 then
+      run_normal_motion(keys, count - 1)
+    end
+    local before = state_module.current_pos_1indexed()
+    run_normal_motion(keys, 1)
+    local after = state_module.current_pos_1indexed()
+    if before[1] ~= last or not pos_equal(before, after) then
+      return after
+    end
+    if extend then
+      return nil
+    end
+
+    local wanted = vim.fn.winsaveview().curswant + 1
+    if vim.wo.wrap then
+      vim.cmd("normal! g0")
+      wanted = wanted - position.display_col(buffer, state_module.current_pos_1indexed()) + 1
+    end
+    return { last + 1, 1 }, math.max(wanted, 1)
   end
 
   local motion = {}
@@ -343,10 +400,21 @@ function M.new(opts)
     local buffer = vim.api.nvim_get_current_buf()
     local count = count_override or vim.v.count1
     local extend = state.extend_mode_active()
+    local backward = is_backward_word_motion(target)
     local selection = state.current_selection():transform(function(source)
+      if backward and source.head.row == 1 and source.head.col == 0 then
+        return source
+      end
       local anchor, cursor = word_motion_bounds(buffer, target, count, source:cursor())
       if not anchor then
+        if backward and not extend then
+          local start = source:cursor()
+          return span_from_cells(start, start):reversed()
+        end
         return source
+      end
+      if backward and not extend and pos_equal(anchor, cursor) then
+        return span_from_cells(anchor, cursor):reversed()
       end
       return span_from_cells(extend and source:anchor_cell() or anchor, cursor)
     end)
@@ -359,39 +427,31 @@ function M.new(opts)
 
   function motion.find_char(kind, char, count_override)
     local buffer = vim.api.nvim_get_current_buf()
-    local count = count_override or vim.v.count1
-    local source_selection = state.current_selection()
-    local source_entries = source_selection.ranges
-    local entries = {}
+    local extend = state.extend_mode_active()
     local matched_any = false
     local opts = {
-      count = count,
+      count = count_override or vim.v.count1,
       forward = kind == "f" or kind == "t",
       till = kind == "t" or kind == "T",
     }
 
-    for _, source_entry in ipairs(source_entries) do
-      local target = find_char_target(buffer, source_entry:cursor(), char, opts)
-      if target then
-        matched_any = true
-      else
-        target = source_entry:cursor()
+    local selection = state.current_selection():transform(function(source)
+      local cursor = source:cursor()
+      local target = find_char_target(buffer, cursor, char, opts)
+      if not target then
+        return source
       end
 
-      if state.extend_mode_active() then
-        local anchor = source_entry:anchor_cell()
-        table.insert(entries, span_from_cells(anchor, target))
-      else
-        table.insert(entries, span_from_cells(source_entry:cursor(), target))
-      end
-    end
+      matched_any = true
+      return span_from_cells(extend and source:anchor_cell() or cursor, target)
+    end)
 
     if not matched_any then
       return
     end
 
-    publish_ranges(source_selection, entries)
-    if not state.extend_mode_active() then
+    state.set_preview_selection(selection)
+    if not extend then
       state.exit_extend_mode()
     end
   end
@@ -402,6 +462,23 @@ function M.new(opts)
       local buffer = vim.api.nvim_get_current_buf()
       local source_selection = state.current_selection()
       local source_entries = source_selection.ranges
+
+      if (keys == "gj" or keys == "gk") and position.has_final_newline(buffer) then
+        local extend = state.extend_mode_active()
+        local selection = source_selection:transform(function(source)
+          local target, preferred = move_visual_with_eof(buffer, source, keys, count, extend)
+          if not target then
+            return source
+          end
+          local entry = extend and span_from_cells(source:anchor_cell(), target) or cursor_cell(target)
+          entry.goal_display_col = preferred
+          return entry
+        end)
+        if extend or state.preview_active() or selection:primary():cursor()[1] > position.line_count(buffer) then
+          state.set_preview_selection(selection)
+        end
+        return
+      end
 
       if keys == "h" or keys == "l" then
         local entries = {}

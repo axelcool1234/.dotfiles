@@ -140,6 +140,10 @@ function M.has_final_newline(buffer)
   end)
 end
 
+function M.logical_line_count(buffer)
+  return M.line_count(buffer) + (M.has_final_newline(buffer) and 1 or 0)
+end
+
 function M.text_end_column(buffer, row)
   return math.max(M.grapheme_count(M.line_text(buffer, row)), 1)
 end
@@ -242,7 +246,7 @@ function M.boundary_from_byte(buffer, row0, byte_col0)
 end
 
 function M.supports_column(buffer, row, col)
-  return row >= 1 and row <= M.line_count(buffer) and col >= 1 and col <= M.cursor_max_column(buffer, row)
+  return row >= 1 and row <= M.logical_line_count(buffer) and col >= 1 and col <= M.cursor_max_column(buffer, row)
 end
 
 function M.is_newline_pos(buffer, pos)
