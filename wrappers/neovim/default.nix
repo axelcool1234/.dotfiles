@@ -10,6 +10,7 @@
 let
   useNoctaliaTheme = hostVars.desktopShell == "noctalia";
   enableKittyScrollback = hostVars.terminal == "kitty";
+  helixQueries = "${inputs.modded-helix}/runtime/queries";
   leanRepeatIssue = builtins.fromJSON (builtins.readFile inputs.lean-repeat-issue);
   leanRpcCancellationIssue = builtins.fromJSON (builtins.readFile inputs.lean-rpc-cancellation-issue);
   leanNvim =
@@ -111,9 +112,9 @@ in
 {
   imports = [ wlib.wrapperModules.neovim ];
 
-  # Keep the Helix query source available even when Neovim is started with
+  # Use the queries shipped with the Helix wrapper, including when started with
   # `-u NONE`, as the headless motion harnesses do.
-  envDefault.NVIM_HELIX_QUERY_RUNTIME = "${pkgs.helix.runtime}/queries";
+  envDefault.NVIM_HELIX_QUERY_RUNTIME = helixQueries;
 
   # Use this directory itself as the wrapped Neovim config directory.
   settings.config_directory = ./.;
@@ -142,7 +143,7 @@ in
               vim.opt.runtimepath:append(plugin .. "/runtime")
             end
 
-            vim.g.helix_query_runtime = ${builtins.toJSON (pkgs.helix.runtime + "/queries")}
+            vim.g.helix_query_runtime = ${builtins.toJSON helixQueries}
           '';
         }
         nvim-treesitter-textobjects # TODO: wire treesitter motions into Helix-style remaps

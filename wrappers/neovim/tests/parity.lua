@@ -354,6 +354,20 @@ local cases = {
     end,
   },
   {
+    name = "copying a multiline selection steps by its full height",
+    run = function()
+      for _, replay in ipairs({ { "XxC", 2 }, { "3ggXx<M-C>", 1 } }) do
+        with_text_file("one\ntwo\nsix\nred\n", function()
+          feed(replay[1])
+          assert_equal(selection_texts(), { "one\ntwo\n", "six\nred\n" },
+            "copying a two-line selection should preserve two separate blocks")
+          assert_equal(helix.current_selection().primary_index, replay[2],
+            "the copied block should become the primary selection")
+        end)
+      end
+    end,
+  },
+  {
     name = "C can clone to the EOF row after a final newline",
     run = function()
       with_text_file("\n", function()

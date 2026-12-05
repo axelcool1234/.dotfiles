@@ -1,4 +1,5 @@
 require("axelcool1234")
+vim.cmd.runtime("plugin/filetypes.lua")
 local helix = require("axelcool1234.helix")
 
 local function feed(keys)
@@ -529,6 +530,22 @@ local cases = {
     end,
   },
   {
+    name = "CSS rules and typed TSX parameters use the wrapped Helix queries",
+    run = function()
+      local rule = '.label[data-kind="active"] { color: red; }'
+      reset_case({ rule }, "css", 1, 21)
+      run_keys("maf")
+      assert_equal(selection_texts(), { rule }, "maf should select the CSS rule around its selector")
+      run_keys("<A-I>")
+      assert_equal(selection_texts(), { '.label[data-kind="active"]', "{ color: red; }" },
+        "alt-I should separate the rule's selector and declaration block")
+
+      reset_case({ "function Label({ value }: { value: number }) { return <p>{value}</p> }" }, "typescriptreact", 1, 31)
+      run_keys("mia")
+      assert_equal(selection_texts(), { "{ value }: { value: number }" }, "mia should select the complete typed argument")
+    end,
+  },
+  {
     name = "mim no-op without surrounding pair",
     run = function()
       reset_case({ "some text here" }, "text", 1, 7)
@@ -804,7 +821,8 @@ local cases = {
         "}",
       }, "rust", 3, 4)
       run_keys("maT")
-      assert_equal(selection_texts(), { "fn first() {\n    assert!(true);\n}" }, "maT should select around the Rust test item")
+      assert_equal(selection_texts(), { "#[test]\nfn first() {\n    assert!(true);\n}" },
+        "maT should include the test attribute so deleting the test removes its annotation")
 
       reset_case({
         "#[test]",

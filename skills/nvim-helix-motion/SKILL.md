@@ -225,10 +225,10 @@ typing with an active selection retained, and with two selections and a
 chosen primary. Use `--start typed` or `--start multi` to focus on one setup.
 The runner checks the setup before testing the motions.
 
-Use `--language` with `c`, `cpp`, `lua`, `typescript`, `typst`, `lean`,
-`python`, `rust`, or `nix` to synthesize source files. Repeat `--language`
-to rotate through languages in one run or `--file PATH` to sample existing
-UTF-8 source files.
+Use `--language` to synthesize Bash, C, C++, CSS, HTML, JavaScript, JSON,
+Lean, Lua, Nix, Python, Rust, TOML, TSX, TypeScript, Typst, or YAML. Repeat
+`--language` to rotate through languages in one run or `--file PATH` to
+sample existing UTF-8 source files.
 The runner copies the file bytes and basename into a scratch workspace and
 verifies that both editors loaded a parser. Source runs rotate through all
 six motion families by default. Give each language at least six cases to cover
@@ -245,8 +245,9 @@ nix shell nixpkgs#python3 nixpkgs#tinymist -c env HELIX_RUNTIME=/path/to/helix-r
 
 `--lsp` waits for an initialized server in each editor before replaying keys.
 Use `nixpkgs#clang-tools` for C and C++, `nixpkgs#lua-language-server` for Lua,
-`nixpkgs#typescript-language-server` for TypeScript, and `nixpkgs#tinymist`
-for Typst. Use `nixpkgs#ty` for Python, `nixpkgs#nil` for Nix, and
+`nixpkgs#typescript-language-server` and `nixpkgs#typescript` for JavaScript,
+TypeScript, and TSX, and `nixpkgs#tinymist` for Typst. Use `nixpkgs#ty` for
+Python, `nixpkgs#nil` for Nix, and
 `nixpkgs#rust-analyzer`, `nixpkgs#cargo`, and `nixpkgs#rustc` for Rust.
 For Lean, expose `lake` on PATH and set `ELAN_TOOLCHAIN` to an
 installed toolchain when using Elan. Both replay adapters suppress Lean
@@ -262,7 +263,8 @@ languages, and considers files up to 64 KiB. Repeat `--language` to filter.
 Tree-sitter supplies cursor locations in host and injected syntax. The
 runner favors under-sampled node types, including multiline nodes. Use
 `--family endpoints` to sample paired syntax tokens from those files.
-Markdown is available for syntax tests and is skipped in LSP corpus runs.
+By default, LSP corpus runs sample languages with a configured replay server.
+Markdown is available for syntax tests.
 
 ```bash
 nix shell nixpkgs#python3 -c env HELIX_RUNTIME=/path/to/helix-runtime \
@@ -310,6 +312,16 @@ cancellation, Unicode insert and replace, and syntax motions. Use
 `--start all` to vary the state at recording time. `--corpus`, `--language`,
 and `--lsp` also work with this family. Replay JSON keeps both key sequences
 and saves the inline snapshot for each editor that differs.
+
+`--family syntax-history` checks two to five `Alt-o` expansions and then
+replays `Alt-i` through each editor's own history. Expansion must contain
+the previous ranges and preserve their direction when ranges remain separate.
+Shrink must restore the exact directed ranges, cursor, and primary. The
+editors may use different parse trees and reach the root at different depths.
+Corpus runs sample both edges of syntax nodes, including injected nodes.
+Generated runs interleave complete fixtures with fixtures missing a closing
+token to exercise parser recovery while editing. Use `--language`, `--file`,
+or `--corpus` with this family.
 
 When useful, port behavioral cases from:
 

@@ -1,5 +1,7 @@
 """Seeded standalone source fixtures, with nested pairs and misleading delimiters."""
 
+import re
+
 
 SOURCES = {
     "c": ("fixture.c", """\
@@ -119,6 +121,81 @@ in {{
   nested = {{ item = (builtins.elemAt values 0); }};
 }}
 """),
+    "bash": ("fixture.sh", """\
+#!/usr/bin/env bash
+values=({first} {second})
+pick() {{
+  local label="café ] ("
+  # An unmatched bracket: ]
+  printf '%s\\n' "${{values[0]}} $((1 + (2))) $label"
+}}
+pick
+"""),
+    "javascript": ("fixture.js", """\
+export function pick(index) {{
+  const values = [{first}, [{second}, index]];
+  const label = `café ] (${{values[1][0]}})`;
+  const pattern = /[)\\]]+/u;
+  return {{ value: values[0], label, pattern }};
+}}
+"""),
+    "tsx": ("fixture.tsx", """\
+export function Label({{ value }}: {{ value: number }}) {{
+  const values = [{first}, [{second}, value]];
+  return (
+    <section title="café ] (">
+      <span>{{values[1][0]}} / {{value}}</span>
+      {{/* Unmatched bracket: ] */}}
+    </section>
+  );
+}}
+"""),
+    "html": ("fixture.html", """\
+<!doctype html>
+<main>
+  <p title="café ] (">Value</p>
+  <style>
+    .label[data-kind="active"] {{ color: rgb({first}, {second}, 0); }}
+  </style>
+  <script>
+    const list = [{first}, [{second}, 0]];
+    const label = `café ] (${{list[1][0]}})`;
+  </script>
+</main>
+"""),
+    "css": ("fixture.css", """\
+@media (min-width: 32rem) {{
+  .label[data-kind="active"] {{
+    color: rgb({first}, {second}, 0);
+    content: "café ] (";
+    /* Unmatched bracket: ] */
+  }}
+}}
+"""),
+    "json": ("fixture.json", """\
+{{
+  "label": "café ] (",
+  "values": [{first}, [{second}, true]],
+  "extra": {{ "enabled": false }}
+}}
+"""),
+    "toml": ("fixture.toml", '''\
+[[examples]]
+label = "café ] ("
+values = [{first}, [{second}, 0]]
+settings = {{ enabled = true }}
+notes = """A stray ]
+on one line and ( on another."""
+'''),
+    "yaml": ("fixture.yaml", """\
+examples:
+  - label: "café ] ("
+    values: [{first}, [{second}, 0]]
+    settings: {{ enabled: true }}
+    note: 'closing )'
+    script: |
+      echo 'a stray ] and ( in a block scalar'
+"""),
 }
 
 # Each triple describes the actual delimiter tokens and intervening text.
@@ -132,9 +209,25 @@ DELIMITED_EXAMPLES = {
     "python": (("[", "0", "]"), ('"""', "Literal text with a stray [ and }.", '"""'), ("(", "index: int", ")")),
     "rust": (("(", "index: usize", ")"), ('r#"', ' [ } " ) ', '"#'), ("[", "index % values.len()", "]")),
     "nix": (("{", " item = (builtins.elemAt values 0); ", "}"), ('"', "café ] (", '"'), ("${", "label", "}")),
+    "bash": (("[", "0", "]"), ('"', "café ] (", '"'), ("(", "2", ")")),
+    "javascript": (("[", "0", "]"), ("`", "café ] (${values[1][0]})", "`"), ("(", "index", ")")),
+    "tsx": (("[", "0", "]"), ('"', "café ] (", '"'), ("{", "value", "}")),
+    "html": (("[", "0", "]"), ('"', "café ] (", '"'), ("[", 'data-kind="active"', "]")),
+    "css": (("(", "min-width: 32rem", ")"), ('"', "café ] (", '"'), ("[", 'data-kind="active"', "]")),
+    "json": (("{", ' "enabled": false ', "}"), ('"', "café ] (", '"'), ('"', "extra", '"')),
+    "toml": (("{", " enabled = true ", "}"), ('"', "café ] (", '"'), ('"""', "A stray ]\non one line and ( on another.", '"""')),
+    "yaml": (("{", " enabled: true ", "}"), ('"', "café ] (", '"'), ("'", "closing )", "'")),
 }
 
 
 def synthesize(rng, language):
     filename, template = SOURCES[language]
     return filename, template.format(first=rng.randrange(1, 10), second=rng.randrange(2, 100))
+
+
+def omit_closer(rng, text):
+    closers = list(re.finditer(r"[)\]}>](?=[; \t]*$)", text, re.MULTILINE))
+    if closers:
+        start, end = rng.choice(closers).span()
+        return text[:start] + text[end:]
+    return text

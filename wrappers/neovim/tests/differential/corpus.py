@@ -12,12 +12,20 @@ LANGUAGES = {
     **{Path(filename).suffix: language for language, (filename, _) in SOURCES.items()},
     ".cc": "cpp",
     ".cxx": "cpp",
+    ".bash": "bash",
+    ".cjs": "javascript",
+    ".htm": "html",
+    ".jsx": "javascript",
+    ".mjs": "javascript",
     ".md": "markdown",
+    ".yml": "yaml",
 }
+DEFAULT_LSP_LANGUAGES = {"c", "cpp", "javascript", "lean", "lua", "nix", "python", "rust", "tsx", "typescript", "typst"}
 MAX_BYTES = 64 * 1024
 
 
 def tracked_sources(roots, languages, lsp):
+    eligible_languages = set(languages or (DEFAULT_LSP_LANGUAGES if lsp else LANGUAGES.values()))
     groups = defaultdict(set)
     for root in roots:
         root = root.expanduser().resolve(strict=True)
@@ -30,7 +38,7 @@ def tracked_sources(roots, languages, lsp):
         for name in result.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
             path = root / name
             language = LANGUAGES.get(path.suffix)
-            if language is None or (languages and language not in languages) or (lsp and language == "markdown"):
+            if language not in eligible_languages:
                 continue
             if not path.is_symlink() and path.is_file() and 0 < path.stat().st_size <= MAX_BYTES:
                 groups[language].add(path)
@@ -40,14 +48,17 @@ def tracked_sources(roots, languages, lsp):
     return {language: sorted(paths) for language, paths in sorted(groups.items())}
 
 
-def syntax_landmarks(path, data, nvim, snapshot):
+def syntax_landmarks(path, data, nvim, snapshot, edges=False):
     # Probe the same isolated filename and bytes that both editors will open.
     with tempfile.TemporaryDirectory(prefix="helix-syntax-") as directory:
         root = Path(directory)
         fixture = root / path.name
         fixture.write_bytes(data)
         script = Path(__file__).with_name("syntax.lua").resolve()
-        result = snapshot([nvim, "--headless", "-n", "-i", "NONE", str(fixture), "-l", str(script)], root)
+        command = [nvim, "--headless", "-n", "-i", "NONE", str(fixture), "-l", str(script)]
+        if edges:
+            command.append("edges")
+        result = snapshot(command, root)
 
     # Injection traversal order can vary between editor processes.
     sites = {name: sorted(set(offsets)) for name, offsets in sorted(result["sites"].items())}

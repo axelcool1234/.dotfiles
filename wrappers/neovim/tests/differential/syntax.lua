@@ -1,3 +1,5 @@
+-- Load the same nvim-treesitter filetype aliases as the replay adapter.
+vim.cmd.runtime("plugin/filetypes.lua")
 vim.cmd.filetype("detect")
 local buffer = vim.api.nvim_get_current_buf()
 local parser = vim.treesitter.get_parser(buffer, nil, { error = false })
@@ -7,6 +9,7 @@ if parser then
   parser:parse(true)
   local lines = vim.api.nvim_buf_get_lines(buffer, 0, -1, false)
   local crlf = vim.bo[buffer].fileformat == "dos"
+  local position = arg[1] == "edges" and require("axelcool1234.helix.position") or nil
   local open_for = { [")"] = "(", ["]"] = "[", ["}"] = "{", [">"] = "<", ["⟩"] = "⟨" }
   local symmetric = { ['"'] = true, ["'"] = true, ["`"] = true, ["$"] = true }
 
@@ -18,6 +21,13 @@ if parser then
     local row, col, end_row, end_col = node:range()
     if row == end_row and end_col - col <= 3 and lines[row + 1] then
       return lines[row + 1]:sub(col + 1, end_col)
+    end
+  end
+
+  local function add_site(kind, row, col)
+    if lines[row + 1] and col < #lines[row + 1] then
+      sites[kind] = sites[kind] or {}
+      table.insert(sites[kind], offset(row, col))
     end
   end
 
@@ -37,14 +47,27 @@ if parser then
     local pending = { tree:root() }
     while #pending > 0 do
       local node = table.remove(pending)
-      local row, col, end_row = node:range()
-      if node:named() and lines[row + 1] and col < #lines[row + 1] then
+      local row, col, end_row, end_col = node:range()
+      if node:named() and not node:missing() then
         local kind = lang .. ":" .. node:type()
         if row ~= end_row then
           kind = kind .. ":multiline"
         end
-        sites[kind] = sites[kind] or {}
-        table.insert(sites[kind], offset(row, col))
+        add_site(kind, row, col)
+        if position then
+          if end_col == 0 and row < end_row then
+            end_row = end_row - 1
+            end_col = #(lines[end_row + 1] or "")
+          end
+          local line = lines[end_row + 1]
+          if end_col > 0 and line then
+            local grapheme = position.grapheme_col_from_byte_col0(line, end_col - 1)
+            local last_col = position.byte_col0_from_grapheme_col(line, grapheme)
+            if end_row > row or last_col > col then
+              add_site(kind .. ":end", end_row, last_col)
+            end
+          end
+        end
       end
 
       local kind = lang .. ":" .. node:type()

@@ -12,6 +12,7 @@ end
 local parser
 if arg[6] == "source" then
   -- nvim -l skips plugin startup and filetype detection.
+  vim.cmd.runtime("plugin/filetypes.lua")
   vim.cmd.runtime("after/plugin/treesitter.lua")
   if arg[5] == "lsp" then
     vim.cmd.runtime("after/plugin/lsp-config.lua")

@@ -4,8 +4,9 @@
 
 For surround commands, snapshot all ranges before editing and apply the changes
 through one transaction. After `ms<char>`, preserve the Helix selection landing
-behavior around the inserted delimiters. For clone commands such as `C` or
-`<A-c>`, retain the original ranges and append clones. For vertical movement,
+behavior around the inserted delimiters. Clone commands such as `C` and
+`<A-C>` retain the original ranges and step by the full height of each range
+so the copies can stay disjoint. For vertical movement,
 preserve each range's preferred display column across short or wide-character
 lines. Collapsing a selection with `;` resets the goal to the current column.
 
@@ -33,6 +34,10 @@ In Select mode, textobject navigation extends from the current anchor.
 `<A-o>` expands through the active injected language before its host.
 Preserve half-open range direction even when the anchor and cursor occupy
 the same grapheme.
+
+Textobjects use queries from the pinned Helix revision when compatible with
+Neovim's grammar. Rust `maT` includes `#[test]` with the function so deleting
+the test also removes its annotation.
 
 ## Intentional differences
 
@@ -108,3 +113,10 @@ starting selection and actual target to identify the behavior in a replay.
   declaration, starting on the `l` of `let` and pressing `<A-i>` can select
   `values` in Helix. Neovim keeps `l` selected so a shrink command never
   grows the range or moves it to an unrelated token.
+
+### Expanding incomplete syntax
+
+- `Alt-o` grows only to a node containing the full current range. In YAML
+  with `a: [1, 2` followed by `b: later`, start inside `later`. Helix can
+  select just the first line because its parse ends before the cursor.
+  Neovim selects a recovery node that still contains `later`.

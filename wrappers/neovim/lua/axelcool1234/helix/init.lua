@@ -1592,9 +1592,11 @@ local function entry_is_point(entry)
 end
 
 local function clone_entry_to_supported_line(entry, delta, preferred_cursor_col)
-  local cursor_row_delta = delta > 0 and 1 or -1
   local row_offset = entry:anchor_cell()[1] - entry:cursor()[1]
-  local target_cursor_row = entry:cursor()[1] + delta
+  local height = math.abs(row_offset) + 1
+  -- Move the whole range past itself so a clone can stay disjoint.
+  local cursor_row_delta = delta > 0 and height or -height
+  local target_cursor_row = entry:cursor()[1] + delta * height
   local last_row = position.logical_line_count(current_buffer())
 
   if entry_is_point(entry) then

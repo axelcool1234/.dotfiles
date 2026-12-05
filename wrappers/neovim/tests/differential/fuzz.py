@@ -15,7 +15,7 @@ import sys
 import tempfile
 
 from corpus import LANGUAGES, select_site, syntax_landmarks, tracked_sources
-from sources import DELIMITED_EXAMPLES, SOURCES, synthesize
+from sources import DELIMITED_EXAMPLES, SOURCES, omit_closer, synthesize
 
 
 MOTIONS = {
@@ -66,6 +66,8 @@ PROJECT_MARKERS = {
     ".cxx": ("compile_flags.txt", "-std=c++20\n"),
     ".lua": (".luarc.json", "{}\n"),
     ".ts": ("tsconfig.json", "{}\n"),
+    ".tsx": ("tsconfig.json", '{"compilerOptions":{"jsx":"preserve"}}\n'),
+    **dict.fromkeys((".js", ".jsx", ".mjs", ".cjs"), ("jsconfig.json", "{}\n")),
     ".lean": ("lakefile.toml", 'name = "ReplayFixture"\n'),
     ".py": ("pyproject.toml", '[project]\nname = "replay-fixture"\nversion = "0.1.0"\n'),
     ".nix": ("flake.nix", "{ outputs = { self }: {}; }\n"),
@@ -88,6 +90,7 @@ class Case:
     logical_lines: bool = False
     edit_pattern: str | None = None
     control_actions: tuple[str, ...] | None = None
+    syntax_history: bool = False
 
     def endpoint(self):
         if self.delimiter_bytes:
@@ -224,6 +227,11 @@ def generate(rng, family, case, index):
 def motion_cases(rng, family, case, index, starts):
     if family == "macros":
         case = macro_case(rng, case, index)
+    elif family == "syntax-history":
+        setups = ((), ("<A-;>",), ("v",), ("v", "<A-;>"))
+        depth = rng.randint(2, 5)
+        actions = setups[index % len(setups)] + ("<A-o>",) * depth + ("<A-i>",) * depth
+        case = replace(case, actions=actions, syntax_history=True)
     elif family == "history":
         selection_keys = (("v", "l"), ("w",), ("C",))[index % 3]
         case = replace(case, actions=selection_keys + HISTORY_TAIL, history=True)
@@ -324,6 +332,8 @@ def generate_cases(rng, families, starts, options):
         elif options.language:
             language = options.language[file_index]
             filename, text = synthesize(rng, language)
+            if family == "syntax-history" and iteration % 2:
+                text = omit_closer(rng, text)
         elif family == "edits":
             filename, text = None, edit_fixture(rng, index)
         elif family == "macros":
@@ -379,7 +389,7 @@ def generate_corpus_cases(rng, families, starts, options):
                     sites, pairs = {}, {}
                 else:
                     pattern = None
-                    sites, pairs = syntax_landmarks(path, data, options.nvim, snapshot)
+                    sites, pairs = syntax_landmarks(path, data, options.nvim, snapshot, edges=family == "syntax-history")
                     if not (pairs if family == "endpoints" else sites):
                         continue
                 inspected[path] = (text, sites, pairs, pattern)
@@ -532,6 +542,9 @@ def run_editors(case, options, directory):
 
 
 def compare(case, options, directory, setup_cache):
+    if case.syntax_history:
+        return compare_syntax_history(case, options, directory)
+
     if case.control_actions is not None:
         actual = run_editors(case, options, directory)
         control = run_editors(replace(case, actions=case.control_actions), options, directory)
@@ -569,6 +582,55 @@ def compare(case, options, directory, setup_cache):
 
     helix, neovim = run_editors(case, options, directory)
     return differences(case, helix, neovim), helix, neovim
+
+
+def compare_syntax_history(case, options, directory):
+    depth = case.actions.count("<A-o>")
+    setup_end = len(case.actions) - 2 * depth
+    current = run_editors(replace(case, actions=case.actions[:setup_end]), options, directory)
+    names = ("Helix", "Neovim")
+    histories = [[state] for state in current]
+
+    def bounds(state):
+        return [sorted((entry["anchor"], entry["head"])) for entry in state["ranges"]]
+
+    def backward(state):
+        return [entry["head"] < entry["anchor"] for entry in state["ranges"]]
+
+    for step in range(1, depth + 1):
+        current = run_editors(replace(case, actions=case.actions[:setup_end + step]), options, directory)
+        failures = []
+        for name, state, history in zip(names, current, histories):
+            previous = history[-1]
+            old_bounds, new_bounds = bounds(previous), bounds(state)
+            if state["text"] != previous["text"] or state["mode"] != previous["mode"]:
+                failures.append(f"{name} expansion {step} changed text or mode")
+            if any(not any(a <= start <= end <= b for a, b in new_bounds) for start, end in old_bounds):
+                failures.append(f"{name} expansion {step} lost part of the previous selection")
+            if len(old_bounds) == len(new_bounds) and backward(previous) != backward(state):
+                failures.append(f"{name} expansion {step} changed selection direction")
+            if state_differences(previous, state):
+                history.append(state)
+        if failures:
+            return tuple(failures), *current
+
+    # Each editor can reach the root at a different depth. Verify exactly the
+    # history it accumulated while still replaying all requested expansions.
+    for step in range(1, max(map(len, histories))):
+        current = run_editors(replace(case, actions=case.actions[:setup_end + depth + step]), options, directory)
+        failures = []
+        for name, state, history in zip(names, current, histories):
+            if step < len(history):
+                expected = history[-1 - step]
+                changed = state_differences(expected, state)
+                if changed:
+                    failures.append(f"{name} shrink {step} failed to restore the previous selection ({', '.join(changed)})")
+                    state["expected"] = expected
+        if failures:
+            return tuple(failures), *current
+    for state, history in zip(current, histories):
+        state["syntax_steps"] = len(history) - 1
+    return (), *current
 
 
 def compare_history(case, options, directory):
@@ -720,6 +782,14 @@ def validate_case(case):
             raise ValueError("Edit replays require a fresh start, multiple matches, an edit, and u, U, u")
     if case.control_actions is not None and (case.history or case.edit_pattern or case.delimiter_bytes):
         raise ValueError("An inline control cannot be combined with another replay check")
+    if type(case.syntax_history) is not bool:
+        raise ValueError("Replay syntax_history must be a boolean")
+    if case.syntax_history:
+        depth = case.actions.count("<A-o>")
+        tail = ("<A-o>",) * depth + ("<A-i>",) * depth
+        if (not case.filename or not depth or case.actions[-len(tail):] != tail
+            or case.history or case.edit_pattern or case.delimiter_bytes or case.control_actions is not None):
+            raise ValueError("Syntax history requires a source file and matching expand and shrink sequences")
     if type(case.logical_lines) is not bool:
         raise ValueError("Replay logical_lines must be a boolean")
     if any(value is not None and not isinstance(value, str) for value in (case.origin, case.site)):
@@ -805,7 +875,7 @@ def main():
     parser.add_argument("--nvim", default="nvim")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--cases", type=int, default=32)
-    parser.add_argument("--family", choices=(*MOTIONS, "endpoints", "history", "edits", "macros"))
+    parser.add_argument("--family", choices=(*MOTIONS, "endpoints", "history", "edits", "macros", "syntax-history"))
     parser.add_argument("--start", choices=(*STARTS, "all"), default="fresh")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--file", action="append", type=Path, help="sample a UTF-8 source file, repeatable")
@@ -827,7 +897,7 @@ def main():
         parser.error("--language filters --corpus or generates fixtures without --file")
     if options.language and not options.corpus and any(language not in SOURCES for language in options.language):
         parser.error("This language requires --corpus")
-    if options.family in ("treesitter", "history") and not (has_source or options.replay):
+    if options.family in ("treesitter", "history", "syntax-history") and not (has_source or options.replay):
         parser.error(f"--family {options.family} requires a source file")
     if options.family == "endpoints" and not options.replay and (
         not (options.language or options.corpus) or options.start != "fresh"
@@ -887,6 +957,7 @@ def main():
             logical_lines=saved.get("logical_lines", False) or options.logical_lines,
             edit_pattern=saved.get("edit_pattern"),
             control_actions=tuple(control) if control is not None else None,
+            syntax_history=saved.get("syntax_history", False),
         )
         cases = iter((("replay", case),))
         options.logical_lines = case.logical_lines
@@ -897,6 +968,7 @@ def main():
         options.save_replays.mkdir(parents=True, exist_ok=True)
 
     failures = 0
+    syntax_steps = 0
     contexts = set()
     sources = set()
     syntax_sites = set()
@@ -922,6 +994,8 @@ def main():
                     print(context, flush=True)
                     contexts.add(context)
             if not mismatch:
+                if case.syntax_history:
+                    syntax_steps += helix["syntax_steps"] + neovim["syntax_steps"]
                 if endpoint == "closing" and opening_failed:
                     print(f"Case {index}, closing delimiter passed")
                     if not options.keep_going:
@@ -933,7 +1007,7 @@ def main():
                 if endpoint == "closing" and not opening_failed:
                     print(f"Case {index - 1}, opening delimiter passed")
             if (not options.replay and case.delimiter_bytes is None and not case.history
-                and case.edit_pattern is None and case.control_actions is None):
+                and case.edit_pattern is None and case.control_actions is None and not case.syntax_history):
                 if not options.save_replays:
                     print("Generated:", json.dumps(asdict(case), ensure_ascii=False))
 
@@ -955,6 +1029,8 @@ def main():
         if syntax_sites:
             layers = sorted({site.split(":", 1)[0] for site in syntax_sites})
             print("Sampled syntax layers:", ", ".join(layers))
+    if options.family == "syntax-history" or (options.replay and case.syntax_history):
+        print(f"Restored {syntax_steps} syntax expansion steps across both editors")
     if failures:
         if case.delimiter_bytes:
             result = "failed endpoint checks"
@@ -964,6 +1040,8 @@ def main():
             result = "failed edit checks"
         elif case.control_actions is not None:
             result = "failed inline comparison"
+        elif case.syntax_history:
+            result = "failed syntax history checks"
         else:
             result = "differed"
         print(f"{failures} of {index} cases {result} (seed {options.seed})")
