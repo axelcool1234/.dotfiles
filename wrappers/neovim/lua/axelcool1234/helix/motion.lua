@@ -195,7 +195,7 @@ function M.new(opts)
     return range_module.cursor_cell(vim.api.nvim_get_current_buf(), cell)
   end
 
-  local function move_visual_with_eof(buffer, source, keys, count, extend)
+  local function move_visual_with_eof(buffer, source, keys, count, extend, has_preview)
     local last = position.line_count(buffer)
     local cursor = source:cursor()
     local preferred = source.goal_display_col
@@ -209,20 +209,26 @@ function M.new(opts)
         vim.cmd("normal! g0")
         start_col = position.display_col(buffer, state_module.current_pos_1indexed())
       end
-      local col = position.grapheme_col_at_display_col(buffer, last, start_col + (preferred or 1) - 1)
+      local wanted = start_col + (preferred or 1) - 1
+      local col = position.grapheme_col_at_display_col(buffer, last, wanted)
       state_module.move_cursor_to_pos({ last, col })
+      state_module.set_native_goal_column(wanted)
       if count > 1 then
         run_normal_motion(keys, count - 1)
       end
-      return state_module.current_pos_1indexed(), preferred
+      return state_module.current_pos_1indexed(), vim.fn.winsaveview().curswant + 1
     end
 
     if not pos_equal(cursor, state_module.current_pos_1indexed()) then
       state_module.move_cursor_to_pos(cursor)
     end
+    -- Projecting a preview cursor into the window resets Neovim's goal.
+    if has_preview then
+      state_module.set_native_goal_column(preferred or position.display_col(buffer, cursor))
+    end
     if keys == "gk" then
       run_normal_motion(keys, count)
-      return state_module.current_pos_1indexed()
+      return state_module.current_pos_1indexed(), vim.fn.winsaveview().curswant + 1
     end
 
     -- Let Neovim traverse any wrapped screen lines before probing the last
@@ -233,14 +239,14 @@ function M.new(opts)
     local before = state_module.current_pos_1indexed()
     run_normal_motion(keys, 1)
     local after = state_module.current_pos_1indexed()
-    if before[1] ~= last or not pos_equal(before, after) then
-      return after
+    local wanted = vim.fn.winsaveview().curswant + 1
+    if before[1] ~= last or not pos_equal(before, after) or not position.has_final_newline(buffer) then
+      return after, wanted
     end
     if extend then
       return nil
     end
 
-    local wanted = vim.fn.winsaveview().curswant + 1
     if vim.wo.wrap then
       vim.cmd("normal! g0")
       wanted = wanted - position.display_col(buffer, state_module.current_pos_1indexed()) + 1
@@ -463,10 +469,11 @@ function M.new(opts)
       local source_selection = state.current_selection()
       local source_entries = source_selection.ranges
 
-      if (keys == "gj" or keys == "gk") and position.has_final_newline(buffer) then
+      if keys == "gj" or keys == "gk" then
         local extend = state.extend_mode_active()
+        local has_preview = state.preview_active()
         local selection = source_selection:transform(function(source)
-          local target, preferred = move_visual_with_eof(buffer, source, keys, count, extend)
+          local target, preferred = move_visual_with_eof(buffer, source, keys, count, extend, has_preview)
           if not target then
             return source
           end
@@ -474,7 +481,7 @@ function M.new(opts)
           entry.goal_display_col = preferred
           return entry
         end)
-        if extend or state.preview_active() or selection:primary():cursor()[1] > position.line_count(buffer) then
+        if extend or has_preview or selection:primary():cursor()[1] > position.line_count(buffer) then
           state.set_preview_selection(selection)
         end
         return

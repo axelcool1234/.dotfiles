@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 
+from corpus import LANGUAGES, select_site, syntax_landmarks, tracked_sources
 from sources import DELIMITED_EXAMPLES, SOURCES, synthesize
 
 
@@ -32,6 +33,7 @@ SELECTION_ACTIONS = ("v", "<A-;>", ";")
 FRAGMENTS = ("alpha", "b", "a_b", "éclair", "é", "∀", "パー", "👩‍💻", "...")
 SEPARATORS = (" ", "  ", "\t", ".!", "-", "")
 STARTS = ("fresh", "typed", "multi")
+HISTORY_TAIL = ("d", "u", "U", "u")
 SYMMETRIC = "\"'$`"
 PAIRS = (
     ("()", "("), ("[]", "["), ("{}", "{"), ("<>", "<lt>"), ("⟨⟩", "⟨"),
@@ -46,6 +48,8 @@ BRACKET_PATTERN = re.compile("[" + re.escape("".join(PAIR_KEYS)) + "]")
 PROJECT_MARKERS = {
     ".c": ("compile_flags.txt", "-std=c17\n"),
     ".cpp": ("compile_flags.txt", "-std=c++20\n"),
+    ".cc": ("compile_flags.txt", "-std=c++20\n"),
+    ".cxx": ("compile_flags.txt", "-std=c++20\n"),
     ".lua": (".luarc.json", "{}\n"),
     ".ts": ("tsconfig.json", "{}\n"),
     ".lean": ("lakefile.toml", 'name = "ReplayFixture"\n'),
@@ -64,6 +68,10 @@ class Case:
     cursor_byte: int | None = None
     lsp: bool = False
     delimiter_bytes: tuple[int, int, int, int] | None = None
+    history: bool = False
+    origin: str | None = None
+    site: str | None = None
+    logical_lines: bool = False
 
     def endpoint(self):
         if self.delimiter_bytes:
@@ -144,14 +152,9 @@ def generate_brackets(rng, case, index, fresh):
     return replace(case, actions=tuple(actions), cursor_byte=cursor if fresh else None)
 
 
-def generate_endpoints(case, language, index):
-    examples = DELIMITED_EXAMPLES[language]
-    opening, content, closing = examples[index % len(examples)]
-    start = case.text.index(opening + content + closing)
-    open_start = len(case.text[:start].encode("utf-8"))
-    open_end = open_start + len(opening.encode("utf-8"))
-    close_start = open_end + len(content.encode("utf-8"))
-    close_end = close_start + len(closing.encode("utf-8"))
+def endpoint_cases(case, bounds, index):
+    open_start, open_end, close_start, _ = bounds
+    opening = case.text.encode("utf-8")[open_start:open_end].decode("utf-8")
     key = MOTIONS["brackets"][index % len(MOTIONS["brackets"])]
     if key in ("mi", "ma"):
         key += PAIR_KEYS[opening[-1]]
@@ -159,7 +162,17 @@ def generate_endpoints(case, language, index):
         key += "{" if opening == "[" else "["
     for cursor in (open_start, close_start):
         yield replace(case, actions=(key,), cursor_byte=cursor,
-                      delimiter_bytes=(open_start, open_end, close_start, close_end))
+                      delimiter_bytes=bounds)
+
+
+def generate_endpoints(case, language, index):
+    examples = DELIMITED_EXAMPLES[language]
+    opening, content, closing = examples[index % len(examples)]
+    start = case.text.index(opening + content + closing)
+    open_start = len(case.text[:start].encode("utf-8"))
+    open_end = open_start + len(opening.encode("utf-8"))
+    close_start = open_end + len(content.encode("utf-8"))
+    return endpoint_cases(case, (open_start, open_end, close_start, close_start + len(closing.encode("utf-8"))), index)
 
 
 def generate(rng, family, case, index):
@@ -192,6 +205,21 @@ def generate(rng, family, case, index):
     return replace(case, actions=tuple(actions))
 
 
+def motion_cases(rng, family, case, index, starts):
+    if family == "history":
+        selection_keys = (("v", "l"), ("w",), ("C",))[index % 3]
+        case = replace(case, actions=selection_keys + HISTORY_TAIL, history=True)
+    elif family == "brackets":
+        case = generate_brackets(rng, replace(case, site=None), index, "fresh" in starts)
+    else:
+        case = generate(rng, family, case, index)
+    for start in starts:
+        primary = rng.randrange(2) if start == "multi" else 0
+        cursor = case.cursor_byte if start == "fresh" else None
+        site = case.site if start == "fresh" else None
+        yield replace(case, start=start, primary_index=primary, cursor_byte=cursor, site=site)
+
+
 def generate_cases(rng, families, starts, options):
     files = [(path.name, path.read_bytes().decode("utf-8")) for path in options.file or ()]
     file_count = len(files or options.language or ()) or 1
@@ -208,20 +236,64 @@ def generate_cases(rng, families, starts, options):
             filename, text = None, "a({ [b] (c) }) '[(]' \"(x)\" $a + b$\nd(e[f{g}])\n"
         else:
             filename, text = None, generate_text(rng, starts)
-        case = Case(text, (), filename=filename, lsp=options.lsp)
+        case = Case(text, (), filename=filename, lsp=options.lsp, logical_lines=options.logical_lines)
         if family == "endpoints":
-            yield from ((family, endpoint) for endpoint in generate_endpoints(case, language, family_index))
-            continue
-        if family == "brackets":
-            case = generate_brackets(rng, case, family_index, "fresh" in starts)
+            generated = generate_endpoints(case, language, family_index)
         else:
-            if filename and "fresh" in starts:
+            if filename and family != "brackets" and "fresh" in starts:
                 case = replace(case, cursor_byte=source_cursor(rng, text))
-            case = generate(rng, family, case, family_index)
-        for start in starts:
-            primary = rng.randrange(2) if start == "multi" else 0
-            cursor = case.cursor_byte if start == "fresh" else None
-            yield family, replace(case, start=start, primary_index=primary, cursor_byte=cursor)
+            generated = motion_cases(rng, family, case, family_index, starts)
+        yield from ((family, sample) for sample in generated)
+
+
+def generate_corpus_cases(rng, families, starts, options):
+    groups = tracked_sources(options.corpus, options.language, options.lsp)
+    for paths in groups.values():
+        rng.shuffle(paths)
+    languages = tuple(groups)
+    inspected = {}
+    visits = {}
+    for index in range(options.cases):
+        iteration, language_index = divmod(index, len(languages))
+        language = languages[language_index]
+        family = families[(iteration + language_index) % len(families)]
+        family_index = iteration // len(families)
+        paths = groups[language]
+        while paths:
+            path = paths.pop()
+            if path not in inspected:
+                data = path.read_bytes()
+                try:
+                    text = data.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                if not text.strip() or "\0" in text:
+                    continue
+                if "typed" in starts and not can_type_start(text):
+                    continue
+                if "multi" in starts and not has_two_physical_lines(text):
+                    continue
+                sites, pairs = syntax_landmarks(path, data, options.nvim, snapshot)
+                if not (pairs if family == "endpoints" else sites):
+                    continue
+                inspected[path] = (text, sites, pairs)
+            text, sites, pairs = inspected[path]
+            paths.insert(0, path)
+            break
+        else:
+            raise ValueError(f"No suitable {language} corpus files for {family} with --start {options.start}")
+
+        case = Case(text, (), filename=path.name, lsp=options.lsp, origin=str(path),
+                    logical_lines=options.logical_lines)
+        if family == "endpoints":
+            bounds, kind = select_site(rng, pairs, visits)
+            generated = endpoint_cases(replace(case, site=kind), bounds, family_index)
+        else:
+            cursor, kind = select_site(rng, sites, visits)
+            if "fresh" in starts:
+                case = replace(case, cursor_byte=cursor, site=kind)
+            generated = motion_cases(rng, family, case, family_index, starts)
+        yield from ((family, sample) for sample in generated)
 
 
 def executable(path):
@@ -333,6 +405,7 @@ def run_editors(case, options, directory):
             "" if case.cursor_byte is None else str(case.cursor_byte),
             "lsp" if case.lsp else "",
             "source" if case.filename else "",
+            "logical-lines" if case.logical_lines else "",
         ],
         workspace,
     )
@@ -363,8 +436,34 @@ def compare(case, options, directory, setup_cache):
         if not case.actions:
             return (), helix, neovim
 
+    if case.history:
+        return compare_history(case, options, directory)
+
     helix, neovim = run_editors(case, options, directory)
     return differences(case, helix, neovim), helix, neovim
+
+
+def compare_history(case, options, directory):
+    through_delete = len(case.actions) - len(HISTORY_TAIL) + 1
+    deleted = run_editors(replace(case, actions=case.actions[:through_delete]), options, directory)
+    for name, state in zip(("Helix", "Neovim"), deleted):
+        if state["text"] == case.text:
+            return (f"after deletion: {name} should have changed the text",), *deleted
+
+    for index, checkpoint in enumerate(("first undo", "redo", "second undo"), 1):
+        current = run_editors(replace(case, actions=case.actions[:through_delete + index]), options, directory)
+        expected = tuple(state["text"] for state in deleted) if index == 2 else (case.text, case.text)
+        failures = tuple(
+            f"after {checkpoint}: {name} should restore {'the deletion' if index == 2 else 'the original text'}"
+            for name, state, text in zip(("Helix", "Neovim"), current, expected)
+            if state["text"] != text
+        )
+        if failures:
+            return failures, *current
+
+    if deleted[0]["text"] != deleted[1]["text"]:
+        return ("after deletion: text differs. Both undo checkpoints restored the original.",), *deleted
+    return (), *current
 
 
 def prune(parts, accepts):
@@ -425,6 +524,14 @@ def validate_case(case):
         raise ValueError("Replay filename must be a single filename")
     if case.lsp and not case.filename:
         raise ValueError("--lsp requires a source filename")
+    if type(case.history) is not bool or (
+        case.history and (not case.filename or case.delimiter_bytes or case.actions[-4:] != HISTORY_TAIL)
+    ):
+        raise ValueError("History replays need a source filename and must end in d, u, U, u")
+    if type(case.logical_lines) is not bool:
+        raise ValueError("Replay logical_lines must be a boolean")
+    if any(value is not None and not isinstance(value, str) for value in (case.origin, case.site)):
+        raise ValueError("Replay origin and site must be strings")
     if case.cursor_byte is not None:
         data = case.text.encode("utf-8")
         if (
@@ -465,6 +572,40 @@ def describe_cursor(case):
     print(f"Cursor at {case.filename or 'fixture.txt'}:{row}:{column} (byte {case.cursor_byte}{side})")
 
 
+def report_failure(case, mismatch, helix, neovim, options):
+    if case.origin:
+        print("Source:", case.origin)
+    if case.site:
+        print("Syntax:", case.site)
+    describe_cursor(case)
+    print("Differences:", ", ".join(mismatch))
+
+    payload = asdict(case)
+    if options.save_replays:
+        payload.update(differences=mismatch, helix=helix, neovim=neovim)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=options.save_replays,
+            prefix="replay-", suffix=".json", delete=False,
+        ) as replay:
+            json.dump(payload, replay, ensure_ascii=False, indent=2)
+            replay.write("\n")
+        print("Replay file:", replay.name, flush=True)
+    else:
+        print("Replay:", json.dumps(payload, ensure_ascii=False))
+        print("Helix:", json.dumps(helix, ensure_ascii=False))
+        print("Neovim:", json.dumps(neovim, ensure_ascii=False), flush=True)
+
+
+def check_logical_layout(config):
+    import tomllib
+
+    with Path(config).open("rb") as handle:
+        settings = tomllib.load(handle)
+    if settings.get("editor", {}).get("soft-wrap", {}).get("enable", False):
+        raise ValueError("--logical-lines requires Helix soft wrapping to be disabled")
+    print("Layout: logical lines (wrapping disabled)", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--helix", default="~/Projects/helix/target/debug/hx")
@@ -472,27 +613,36 @@ def main():
     parser.add_argument("--nvim", default="nvim")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--cases", type=int, default=32)
-    parser.add_argument("--family", choices=(*MOTIONS, "endpoints"))
+    parser.add_argument("--family", choices=(*MOTIONS, "endpoints", "history"))
     parser.add_argument("--start", choices=(*STARTS, "all"), default="fresh")
     source = parser.add_mutually_exclusive_group()
-    source.add_argument("--language", action="append", choices=SOURCES, help="generate source fixtures, repeatable")
     source.add_argument("--file", action="append", type=Path, help="sample a UTF-8 source file, repeatable")
+    source.add_argument("--corpus", action="append", type=Path, help="sample tracked source files under a Git directory, repeatable")
+    parser.add_argument("--language", action="append", choices=sorted(set(LANGUAGES.values())),
+                        help="generate fixtures or filter corpus languages, repeatable")
     parser.add_argument("--lsp", action="store_true", help="require an initialized language server in both editors")
+    parser.add_argument("--logical-lines", action="store_true", help="compare with wrapping disabled in both editors")
     parser.add_argument("--keep-going", action="store_true", help="continue after reporting each mismatch")
     parser.add_argument("--replay", type=Path, help="JSON object with text and actions from a previous failure")
+    parser.add_argument("--save-replays", type=Path, help="write full failure replays to this directory")
     options = parser.parse_args()
     if options.cases < 1:
         parser.error("--cases must be positive")
-    if (options.language or options.file) and options.replay:
-        parser.error("--file and --language cannot be combined with --replay")
-    if options.family == "treesitter" and not (options.language or options.file or options.replay):
-        parser.error("--family treesitter requires --file or --language")
+    has_source = options.language or options.file or options.corpus
+    if has_source and options.replay:
+        parser.error("--file, --language, and --corpus cannot be combined with --replay")
+    if options.file and options.language:
+        parser.error("--language filters --corpus or generates fixtures without --file")
+    if options.language and not options.corpus and any(language not in SOURCES for language in options.language):
+        parser.error("This language requires --corpus")
+    if options.family in ("treesitter", "history") and not (has_source or options.replay):
+        parser.error(f"--family {options.family} requires a source file")
     if options.family == "endpoints" and not options.replay and (
-        not options.language or options.start != "fresh"
+        not (options.language or options.corpus) or options.start != "fresh"
     ):
-        parser.error("--family endpoints requires --language and a fresh start")
-    if options.lsp and not (options.language or options.file or options.replay):
-        parser.error("--lsp requires --file, --language, or --replay")
+        parser.error("--family endpoints requires --language or --corpus and a fresh start")
+    if options.lsp and not (has_source or options.replay):
+        parser.error("--lsp requires a source file")
     options.helix = executable(options.helix)
     options.nvim = executable(options.nvim)
     options.helix_config = str(options.helix_config.expanduser().resolve(strict=True))
@@ -502,10 +652,13 @@ def main():
         families = (options.family,)
     else:
         families = tuple(
-            family for family in MOTIONS if options.file or options.language or family != "treesitter"
+            family for family in MOTIONS if has_source or family != "treesitter"
         )
     starts = STARTS if options.start == "all" else (options.start,)
-    cases = generate_cases(rng, families, starts, options)
+    if options.corpus:
+        cases = generate_corpus_cases(rng, families, starts, options)
+    else:
+        cases = generate_cases(rng, families, starts, options)
     if options.replay:
         saved = json.loads(options.replay.read_text(encoding="utf-8"))
         if (
@@ -521,14 +674,31 @@ def main():
         ):
             raise ValueError("Replay delimiter_bytes must be a list of four byte offsets")
         case = Case(
-            saved["text"], tuple(saved["actions"]), saved.get("start", "fresh"),
-            saved.get("primary_index", 0), saved.get("filename"), saved.get("cursor_byte"),
-            saved.get("lsp", False) or options.lsp, None if delimiters is None else tuple(delimiters),
+            text=saved["text"],
+            actions=tuple(saved["actions"]),
+            start=saved.get("start", "fresh"),
+            primary_index=saved.get("primary_index", 0),
+            filename=saved.get("filename"),
+            cursor_byte=saved.get("cursor_byte"),
+            lsp=saved.get("lsp", False) or options.lsp,
+            delimiter_bytes=None if delimiters is None else tuple(delimiters),
+            history=saved.get("history", False),
+            origin=saved.get("origin"),
+            site=saved.get("site"),
+            logical_lines=saved.get("logical_lines", False) or options.logical_lines,
         )
         cases = iter((("replay", case),))
+        options.logical_lines = case.logical_lines
+    if options.logical_lines:
+        check_logical_layout(options.helix_config)
+    if options.save_replays:
+        options.save_replays = options.save_replays.expanduser().resolve()
+        options.save_replays.mkdir(parents=True, exist_ok=True)
 
     failures = 0
     contexts = set()
+    sources = set()
+    syntax_sites = set()
     opening_failed = False
     with tempfile.TemporaryDirectory(prefix="helix-replay-") as path:
         for index, (family, case) in enumerate(cases, 1):
@@ -538,6 +708,10 @@ def main():
             # Action-only reductions share the same independently verified setup.
             setup_cache = {}
             mismatch, helix, neovim = compare(case, options, directory, setup_cache)
+            if case.origin:
+                sources.add(case.origin)
+            if case.site:
+                syntax_sites.add(case.site)
             endpoint = case.endpoint()
             if endpoint == "opening":
                 opening_failed = bool(mismatch)
@@ -557,8 +731,9 @@ def main():
                 print(f"Seed {options.seed}, case {index}, family {family}, start {case.start}")
                 if endpoint == "closing" and not opening_failed:
                     print(f"Case {index - 1}, opening delimiter passed")
-            if not options.replay and case.delimiter_bytes is None:
-                print("Generated:", json.dumps(asdict(case), ensure_ascii=False))
+            if not options.replay and case.delimiter_bytes is None and not case.history:
+                if not options.save_replays:
+                    print("Generated:", json.dumps(asdict(case), ensure_ascii=False))
 
                 def retains_mismatch(candidate):
                     return starting_fixture(candidate) is not None and compare(
@@ -569,16 +744,22 @@ def main():
                 replayed, left, right = compare(minimal, options, directory, setup_cache)
                 if replayed == mismatch:
                     case, helix, neovim = minimal, left, right
-            print("Replay:", json.dumps(asdict(case), ensure_ascii=False))
-            describe_cursor(case)
-            print("Differences:", ", ".join(mismatch))
-            print("Helix:", json.dumps(helix, ensure_ascii=False))
-            print("Neovim:", json.dumps(neovim, ensure_ascii=False))
+            report_failure(case, mismatch, helix, neovim, options)
             if not options.keep_going and endpoint != "opening":
                 break
 
+    if options.corpus:
+        print(f"Corpus sampled {len(sources)} files and {len(syntax_sites)} syntax kinds")
+        if syntax_sites:
+            layers = sorted({site.split(":", 1)[0] for site in syntax_sites})
+            print("Sampled syntax layers:", ", ".join(layers))
     if failures:
-        result = "failed endpoint checks" if case.delimiter_bytes else "differed"
+        if case.delimiter_bytes:
+            result = "failed endpoint checks"
+        elif case.history:
+            result = "failed history checks"
+        else:
+            result = "differed"
         print(f"{failures} of {index} cases {result} (seed {options.seed})")
         return 1
 

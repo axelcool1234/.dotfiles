@@ -27,6 +27,10 @@ function M.move_cursor_to_pos(pos)
   vim.api.nvim_win_set_cursor(0, M.buffer_cursor_pos(current_buffer(), pos))
 end
 
+function M.set_native_goal_column(display_col)
+  vim.fn.winrestview({ curswant = display_col - 1 })
+end
+
 local function cursor_preview_cell(buffer, pos)
   local line = position.line_text(buffer, pos[1])
   local col = pos[2]

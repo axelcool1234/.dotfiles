@@ -114,7 +114,7 @@ function M.new(opts)
   end
 
   local function entry_forward(entry)
-    return not pos_before(entry:cursor(), entry:anchor_cell())
+    return entry:direction() >= 0
   end
 
   local function same_entry(left, right)
@@ -336,6 +336,30 @@ function M.new(opts)
     end
 
     return candidates[1].entry
+  end
+
+  local function expand_treesitter_entry(source_entry)
+    local range = { entry_range_for_treesitter(source_entry) }
+    local context = language_tree_for_range(range)
+    local layer = context and context.language_tree
+    local from, to = source_entry:from(), source_entry:to()
+
+    -- Grow through the active injection before climbing into its host.
+    while layer do
+      local node = layer:node_for_range(range)
+      while node do
+        local candidate = ts_node_range(node)
+        local before = position.compare_boundaries(candidate.anchor, from)
+        local after = position.compare_boundaries(candidate.head, to)
+        if before <= 0 and after >= 0 and (before < 0 or after > 0) then
+          return entry_forward(source_entry) and candidate or candidate:reversed()
+        end
+        node = node:parent()
+      end
+      layer = layer:parent()
+    end
+
+    return source_entry
   end
 
   local function coarse_treesitter_entry(source_entry, around)
@@ -1072,8 +1096,8 @@ function M.new(opts)
     local source = current_selection()
     local changed = false
     local selection = source:transform(function(source_entry)
-      local entry = selection_aware_treesitter_entry(source_entry, true)
-      changed = changed or not same_entry(entry, source_entry)
+      local entry = expand_treesitter_entry(source_entry)
+      changed = changed or entry ~= source_entry
       return entry
     end)
     if not changed then
@@ -1155,7 +1179,7 @@ function M.new(opts)
   function match.select_all_siblings()
     local source = current_selection()
     local selection = source:transform_iter(function(source_entry, source_index)
-      local backward = pos_before(source_entry:cursor(), source_entry:anchor_cell())
+      local backward = not entry_forward(source_entry)
       local node = selected_or_seed_treesitter_node(source_entry, true)
       local parent = node and node:parent() or nil
       while parent and parent:child_count() <= 1 do
@@ -1178,7 +1202,7 @@ function M.new(opts)
       for _, sibling in ipairs(siblings) do
         local entry = treesitter_node_entry(sibling, true)
         if backward then
-          entry = span_from_cells(entry:end_cell(), entry:start_cell())
+          entry = entry:reversed()
         end
         entries[#entries + 1] = entry
       end
@@ -1189,7 +1213,7 @@ function M.new(opts)
 
   function match.select_all_children()
     local selection = current_selection():transform_iter(function(source_entry)
-      local backward = pos_before(source_entry:cursor(), source_entry:anchor_cell())
+      local backward = not entry_forward(source_entry)
       local node = selected_or_seed_treesitter_node(source_entry, true)
       local children = named_children(node)
       if #children == 0 then
@@ -1199,7 +1223,7 @@ function M.new(opts)
       for _, child in ipairs(children) do
         local entry = treesitter_node_entry(child, true)
         if backward then
-          entry = span_from_cells(entry:end_cell(), entry:start_cell())
+          entry = entry:reversed()
         end
         entries[#entries + 1] = entry
       end
@@ -2164,11 +2188,8 @@ function M.new(opts)
     end
 
     local start_pos, end_pos = region_entry_positions(region)
-    if pos_before(source_entry:cursor(), source_entry:anchor_cell()) then
-      return span_from_cells(end_pos, start_pos)
-    end
-
-    return span_from_cells(start_pos, end_pos)
+    local entry = span_from_cells(start_pos, end_pos)
+    return entry_forward(source_entry) and entry or entry:reversed()
   end
 
   inner_surround_region = function(region)

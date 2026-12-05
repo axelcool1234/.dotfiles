@@ -3274,13 +3274,12 @@ end
 function M.collapse_selections_to_cursors()
   if state.preview_active() then
     local selection = current_preview_selection():transform(function(entry)
-      local collapsed = point_entry(entry:cursor())
-      collapsed.goal_display_col = entry.goal_display_col
-      return collapsed
+      return point_entry(entry:cursor())
     end)
     sync_cursors_to_selection(selection)
-    return
   end
+  local primary = current_selection():primary()
+  state_module.set_native_goal_column(position.display_col(current_buffer(), primary:cursor()))
 end
 
 function M.delete(register_name)
@@ -3831,15 +3830,9 @@ function M.split_selection_by_line()
   set_preview_selection(selection)
 end
 
-local function entry_is_backward(entry)
-  return pos_before(entry:cursor(), entry:anchor_cell())
-end
-
 local function directed_entry(source, start_pos, end_pos)
-  if entry_is_backward(source) then
-    return span_from_cells(end_pos, start_pos)
-  end
-  return span_from_cells(start_pos, end_pos)
+  local entry = span_from_cells(start_pos, end_pos)
+  return source:direction() < 0 and entry:reversed() or entry
 end
 
 function M.extend_to_line_bounds()

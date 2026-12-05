@@ -125,25 +125,9 @@ end of the last physical line.
     `integer.lua`, `case.lua`, and `surround.lua`. `init.lua` should coordinate
     prompts, state, history, and editor APIs rather than duplicate algorithms.
 
-For surround commands, snapshot all ranges before editing and apply the changes
-through one transaction. After `ms<char>`, preserve the Helix selection landing
-behavior around the inserted delimiters. For clone commands such as `C` or
-`<A-c>`, retain the original ranges and append clones. For vertical movement,
-preserve each range's preferred display column across short or wide-character
-lines.
-
-Prefer the innermost pair containing the cursor for syntax-backed matching.
-In Lua's `(values[2])[1]`, `mm` from `values` goes to the enclosing `)`.
-`mm` also pairs the dollars of a parsed Typst math expression. Tree-sitter
-can disambiguate explicit same-character pairs from either delimiter. Match
-and edit whole delimiter tokens in Lua long strings, Python strings, Rust
-raw strings, and Nix interpolations and indented strings. Count each pair
-once, including when surrounded by another pair.
-
-`<A-n>` and `<A-p>` include punctuation in syntax sibling selection.
-`]z` and `[z` navigate named siblings. Use the entire current selection to
-find its syntax node for sibling, child, and parent boundary commands.
-In Select mode, textobject navigation extends from the current anchor.
+Consult the command-specific expectations when changing surround, cursor
+cloning, vertical motion, matching, or Tree-sitter commands.
+[Motion behavior](references/behavior.md)
 
 ## Validation
 
@@ -197,7 +181,8 @@ observations against Neovim's real mappings. Run from matching starting states
 on identical fixture bytes. A freshly opened file can start with a lone cursor
 while typing the same text can leave a Neovim selection active. Test both
 entry points when relevant and make final newlines explicit in file fixtures.
-Check local mappings and documented preferences before classifying a mismatch.
+Check local mappings and the recorded decisions before classifying a mismatch.
+[Intentional differences](references/behavior.md#intentional-differences)
 
 If replay fails, inspect and repair the `--keys` implementation on the local
 `headless-replay` branch as part of the differential test. Rebuild it, run the
@@ -220,8 +205,8 @@ Use `--family` to focus on `word`, `find`, `lines`, `vertical`, `brackets`, or
 including quotes and dollars, `mdm`, and `mrm` with a replacement character.
 The Tree-sitter family covers syntax selection, siblings, parent boundaries,
 direct textobject selection, and `[`/`]` textobject navigation. Use
-`--keep-going` to report all sampled
-differences. Save the JSON after `Replay:` to a file and pass it with
+`--keep-going` to report all sampled differences. Save the JSON after
+`Replay:` to a file and pass it with
 `--replay` to reproduce the case. Discuss bracket differences with the user
 before changing behavior. Check the existing expectations in
 `wrappers/neovim/tests/match.lua` and record the starting cursor, keys, and
@@ -245,11 +230,11 @@ Use `--language` with `c`, `cpp`, `lua`, `typescript`, `typst`, `lean`,
 to rotate through languages in one run or `--file PATH` to sample existing
 UTF-8 source files.
 The runner copies the file bytes and basename into a scratch workspace and
-verifies that both editors loaded a parser. Source runs cover the six regular,
-Tree-sitter, and bracket families by default. Give each language at least six
-cases to cover every family. Source replays preserve the file and starting UTF-8 byte
-offset while minimizing the key sequence. Use `HELIX_RUNTIME` with the Helix
-runtime in the Nix store reported by `hx --health`.
+verifies that both editors loaded a parser. Source runs rotate through all
+six motion families by default. Give each language at least six cases to cover
+every family. Source replays preserve the file and starting UTF-8 byte offset
+while minimizing the key sequence. Use `HELIX_RUNTIME` with the Helix runtime
+in the Nix store reported by `hx --health`.
 
 ```bash
 nix shell nixpkgs#python3 nixpkgs#tinymist -c env HELIX_RUNTIME=/path/to/helix-runtime \
@@ -270,6 +255,39 @@ Source project files run in the scratch workspace with minimal project
 markers, so imported modules and project settings may differ from the
 original workspace. The Helix integration binary needs `--at-byte` and
 `--wait-lsp` for these runs.
+
+Repeat `--corpus DIR` to sample real source from tracked UTF-8 files under
+Git directories. Sampling uses the working file bytes, rotates through
+languages, and considers files up to 64 KiB. Repeat `--language` to filter.
+Tree-sitter supplies cursor locations in host and injected syntax. The
+runner favors under-sampled node types, including multiline nodes. Use
+`--family endpoints` to sample paired syntax tokens from those files.
+Markdown is available for syntax tests and is skipped in LSP corpus runs.
+
+```bash
+nix shell nixpkgs#python3 -c env HELIX_RUNTIME=/path/to/helix-runtime \
+  python3 -B wrappers/neovim/tests/differential/fuzz.py \
+  --nvim "$neovim_out/bin/nvim" --helix-config /path/to/config.toml \
+  --corpus wrappers/neovim --corpus "$HOME/Projects/helix/book/src" \
+  --seed 42 --cases 48 --logical-lines --keep-going \
+  --save-replays /tmp/helix-corpus-replays
+```
+
+`--save-replays DIR` stores the full fixture, recorded states, and checks
+for each failure. The terminal report gives the path, original source, and
+starting syntax node when available. Pass the saved file to `--replay`.
+
+Use `--logical-lines` for a shared unwrapped layout on long source lines.
+The Helix config must have soft wrapping disabled. The flag disables
+Neovim wrapping for the replay and is saved in the replay JSON. Without
+it, runs use each editor's configured wrapping and headless viewport.
+
+`--family history` exercises select-mode, word, and cloned-cursor deletes.
+It checks text after deletion, undo, redo, and a second undo. Each undo
+should restore the original bytes and redo should reproduce that editor's
+deletion. It also reports when the editors delete different text even
+though both undo cleanly. Use this family on real files to exercise edits
+around Unicode, indentation, and multiline syntax.
 
 When useful, port behavioral cases from:
 

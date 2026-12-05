@@ -60,6 +60,10 @@ if arg[5] == "lsp" then
   assert(attached, "No Neovim language server initialized within 10 seconds")
 end
 
+if arg[7] == "logical-lines" then
+  vim.wo.wrap = false
+end
+
 -- Match the cursor used by Helix when no file position was specified.
 local cursor_byte = tonumber(arg[4]) or 0
 local cursor = { 1, 0 }

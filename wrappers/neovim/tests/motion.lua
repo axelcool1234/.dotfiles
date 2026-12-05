@@ -410,6 +410,49 @@ local cases = {
     end,
   },
   {
+    name = "syntax expansion starts in an injection and can reach the host fence",
+    run = function()
+      reset_case({ "Intro", "```toml", "[editor.cursor-shape]", 'insert = "bar"', "```", "After" }, 3, 1)
+      start_treesitter("markdown")
+      helix.expand_selection()
+      assert_equal(selection_texts(), { "editor" }, "the first expansion should select the TOML key")
+      helix.expand_selection()
+      assert_equal(selection_texts(), { "editor.cursor-shape" }, "the second expansion should select the dotted key")
+
+      local fence = "```toml\n[editor.cursor-shape]\ninsert = \"bar\"\n```\n"
+      for _ = 1, 5 do
+        if selection_texts()[1] == fence then
+          break
+        end
+        helix.expand_selection()
+      end
+      assert_equal(selection_texts(), { fence }, "repeated expansion should reach the Markdown fence")
+      helix.shrink_selection()
+      assert_equal(selection_texts(), { '[editor.cursor-shape]\ninsert = "bar"\n' },
+        "shrinking from the fence should restore the injected selection")
+    end,
+  },
+  {
+    name = "line bounds and syntax siblings preserve a backward single cell",
+    run = function()
+      reset_case({ "ab c", "tail" }, 1, 2)
+      helix.flip_selection_direction()
+      helix.extend_to_line_bounds()
+      assert_equal(selection_texts(), { "ab c\n" }, "X should select the whole line")
+      assert_equal(helix.primary_range():direction(), -1, "X should preserve the backward direction")
+      assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 0 }, "the backward line should land at its start")
+
+      reset_case({ "return foo(bar, baz)" }, 1, 11)
+      start_treesitter("lua")
+      helix.flip_selection_direction()
+      helix.select_all_treesitter_siblings()
+      assert_equal(selection_texts(), { "bar", "baz" }, "alt-a should select both arguments")
+      for _, range in ipairs(helix.current_selection().ranges) do
+        assert_equal(range:direction(), -1, "siblings should inherit the backward direction")
+      end
+    end,
+  },
+  {
     name = "syntax children are named and sibling traversal includes punctuation",
     run = function()
       reset_case({ "return foo(bar, baz)" }, 1, 11)
@@ -538,6 +581,25 @@ local cases = {
       vim.api.nvim_win_set_cursor(0, { 1, 0 })
       helix.move_textual_line_down()
       assert_equal(vim.api.nvim_win_get_cursor(0)[1], 2, "gj should move to the next actual text row")
+      vim.wo.wrap = false
+    end,
+  },
+  {
+    name = "visual motion keeps its goal on short lines and collapse resets it",
+    run = function()
+      for _, wrap in ipairs({ false, true }) do
+        reset_case({ "abcdefghijklmnop", "abcdefghijklmnop", "x", "abcdefghijklmnop" }, 2, 12)
+        vim.wo.wrap = wrap
+        feed("vj2k")
+        assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 12 },
+          "select-mode vertical motion should return to the original column after crossing the short line")
+
+        reset_case({ "}", "", "abcdefghijk", "abcdefghijklmnop", "pub foo" }, 5, 0)
+        vim.wo.wrap = wrap
+        feed("h2k;k")
+        assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 0 },
+          "collapse should use the current display column for the next vertical move")
+      end
       vim.wo.wrap = false
     end,
   },
