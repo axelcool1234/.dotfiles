@@ -189,6 +189,21 @@ If replay fails, inspect and repair the `--keys` implementation on the local
 fixture that exposed the failure. Preserve Helix's motion behavior and
 derive the comparison from the state after real key dispatch.
 
+For broader exploration, run the opt-in motion fuzzer with a current Neovim
+wrapper and the same Helix config. It generates valid key sequences and
+reports a reduced JSON fixture on the first difference.
+
+```bash
+neovim_out=$(nix build --no-link --print-out-paths .#neovim)
+nix shell nixpkgs#python3 -c python3 wrappers/neovim/tests/differential/fuzz.py \
+  --nvim "$neovim_out/bin/nvim" --helix-config /path/to/config.toml --seed 42
+```
+
+Use `--family` to focus on `word`, `find`, `lines`, or `vertical`. Save the
+JSON after `Replay:` to a file and pass it with `--replay` to reproduce the same
+case. Check the starting state and local preferences before turning a reduced
+case into a regression test.
+
 When useful, port behavioral cases from:
 
 - `~/Projects/helix/helix-term/tests/test/movement.rs`
