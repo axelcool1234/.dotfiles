@@ -301,6 +301,16 @@ the runner selects repeated literal words in source. Use `--lsp` to repeat
 the checks with the language server active. A saved replay runs the same
 checks and reports the first failing checkpoint.
 
+`--family macros` records and replays short programs with `Q` and `q`.
+It compares each editor's text, mode, and directed selections against the
+same program executed directly in that editor. Cases vary the register,
+repeat count, replay location, and multi-selection setup. Some record a
+second macro and call it from the first. Programs cover prompted searches,
+cancellation, Unicode insert and replace, and syntax motions. Use
+`--start all` to vary the state at recording time. `--corpus`, `--language`,
+and `--lsp` also work with this family. Replay JSON keeps both key sequences
+and saves the inline snapshot for each editor that differs.
+
 When useful, port behavioral cases from:
 
 - `~/Projects/helix/helix-term/tests/test/movement.rs`

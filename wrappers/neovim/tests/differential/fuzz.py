@@ -87,6 +87,7 @@ class Case:
     site: str | None = None
     logical_lines: bool = False
     edit_pattern: str | None = None
+    control_actions: tuple[str, ...] | None = None
 
     def endpoint(self):
         if self.delimiter_bytes:
@@ -221,7 +222,9 @@ def generate(rng, family, case, index):
 
 
 def motion_cases(rng, family, case, index, starts):
-    if family == "history":
+    if family == "macros":
+        case = macro_case(rng, case, index)
+    elif family == "history":
         selection_keys = (("v", "l"), ("w",), ("C",))[index % 3]
         case = replace(case, actions=selection_keys + HISTORY_TAIL, history=True)
     elif family == "brackets":
@@ -233,6 +236,47 @@ def motion_cases(rng, family, case, index, starts):
         cursor = case.cursor_byte if start == "fresh" else None
         site = case.site if start == "fresh" else None
         yield replace(case, start=start, primary_index=primary, cursor_byte=cursor, site=site)
+
+
+def macro_fixture(rng):
+    rows = []
+    for label in ("one", "two", "three", "four", "five"):
+        sample = rng.choice(("éclair", "é", "👩‍💻", "∀", "パー"))
+        words = rng.sample(("alpha", "beta", "item", "long_name", "fox"), 3)
+        rows.append(f"{label} {sample} [{words[0]}] [{words[1]}] tag {words[2]} tag")
+    return "\n".join(rows) + rng.choice(("", "\n"))
+
+
+def macro_case(rng, case, index):
+    query = (source_edit_pattern(rng, case.text) if case.filename else None) or "tag"
+    programs = (
+        ("w", "<A-;>"), ("v", "2l", "d"), ("f]", "mim"), ("f]", "r界"),
+        ("i界x<backspace>é<esc>", "w"), (f"/{query}<ret>", "n"),
+        (f"?{query}<ret>", "N"), (f"/{query}<esc>", "l"),
+        ("<A-o>", "<A-i>", "l"), ("x", "C", "d"),
+        ("%", f"s{query}<ret>", "<A-;>", "r界"),
+    )
+    round_index, program_index = divmod(index, len(programs))
+    body = programs[program_index]
+    variant = (program_index + round_index) % 3
+    register = ("", '"a', '"A')[variant]
+    record_setup, inline_setup = (), ()
+    recorded, inline = body, body
+    if variant == 2:
+        inner = ("w", "l")
+        record_setup = ('"zQ', *inner, "Q", "gg")
+        inline_setup = (*inner, "gg")
+        recorded = ('"zq', *body)
+        inline = (*inner, *body)
+
+    relocate = (rng.choice(("2gg", "3gg", "ge")),)
+    if index % 4 == 0 and has_two_physical_lines(case.text):
+        relocate = ("gg", "C", ")")
+    repeat = rng.randint(1, 3)
+    count = str(repeat) if repeat > 1 else ""
+    actions = (*record_setup, register + "Q", *recorded, "Q", *relocate, register + count + "q")
+    control = (*inline_setup, *inline, *relocate, *(inline * repeat))
+    return replace(case, actions=actions, control_actions=control)
 
 
 def edit_fixture(rng, index):
@@ -282,6 +326,8 @@ def generate_cases(rng, families, starts, options):
             filename, text = synthesize(rng, language)
         elif family == "edits":
             filename, text = None, edit_fixture(rng, index)
+        elif family == "macros":
+            filename, text = None, macro_fixture(rng)
         elif family == "brackets":
             filename, text = None, "a({ [b] (c) }) '[(]' \"(x)\" $a + b$\nd(e[f{g}])\n"
         else:
@@ -399,15 +445,20 @@ def endpoint_failure(case, state):
     return None
 
 
-def differences(case, helix, neovim):
-    fields = [field for field in ("text", "mode", "primary_index") if helix[field] != neovim[field]]
-    left, right = helix["ranges"], neovim["ranges"]
-    if len(left) != len(right):
+def state_differences(left, right):
+    fields = [field for field in ("text", "mode", "primary_index") if left[field] != right[field]]
+    left_ranges, right_ranges = left["ranges"], right["ranges"]
+    if len(left_ranges) != len(right_ranges):
         fields.append("range count")
     else:
         for field in ("anchor", "head", "cursor"):
-            if any(a[field] != b[field] for a, b in zip(left, right)):
+            if any(a[field] != b[field] for a, b in zip(left_ranges, right_ranges)):
                 fields.append(field)
+    return fields
+
+
+def differences(case, helix, neovim):
+    fields = state_differences(helix, neovim)
     edits = any(
         action in EDIT_REPLACEMENTS or action.lstrip("0123456789") in EDIT_ROTATIONS
         or action.lstrip("0123456789").startswith(("mdm", "mrm"))
@@ -481,6 +532,17 @@ def run_editors(case, options, directory):
 
 
 def compare(case, options, directory, setup_cache):
+    if case.control_actions is not None:
+        actual = run_editors(case, options, directory)
+        control = run_editors(replace(case, actions=case.control_actions), options, directory)
+        failures = []
+        for name, state, expected in zip(("Helix", "Neovim"), actual, control):
+            mismatch = state_differences(state, expected)
+            if mismatch:
+                failures.append(f"{name} differs from its inline sequence ({', '.join(mismatch)})")
+                state["inline"] = expected
+        return tuple(failures), *actual
+
     if case.edit_pattern is not None:
         return compare_edits(case, options, directory)
 
@@ -656,6 +718,8 @@ def validate_case(case):
             or len(re.findall(pattern, case.text)) < 2
         ):
             raise ValueError("Edit replays require a fresh start, multiple matches, an edit, and u, U, u")
+    if case.control_actions is not None and (case.history or case.edit_pattern or case.delimiter_bytes):
+        raise ValueError("An inline control cannot be combined with another replay check")
     if type(case.logical_lines) is not bool:
         raise ValueError("Replay logical_lines must be a boolean")
     if any(value is not None and not isinstance(value, str) for value in (case.origin, case.site)):
@@ -741,7 +805,7 @@ def main():
     parser.add_argument("--nvim", default="nvim")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--cases", type=int, default=32)
-    parser.add_argument("--family", choices=(*MOTIONS, "endpoints", "history", "edits"))
+    parser.add_argument("--family", choices=(*MOTIONS, "endpoints", "history", "edits", "macros"))
     parser.add_argument("--start", choices=(*STARTS, "all"), default="fresh")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--file", action="append", type=Path, help="sample a UTF-8 source file, repeatable")
@@ -803,6 +867,11 @@ def main():
             not isinstance(delimiters, list) or len(delimiters) != 4 or any(type(byte) is not int for byte in delimiters)
         ):
             raise ValueError("Replay delimiter_bytes must be a list of four byte offsets")
+        control = saved.get("control_actions")
+        if control is not None and (
+            not isinstance(control, list) or not all(isinstance(action, str) and action for action in control)
+        ):
+            raise ValueError("Replay control_actions must be an array of key actions")
         case = Case(
             text=saved["text"],
             actions=tuple(saved["actions"]),
@@ -817,6 +886,7 @@ def main():
             site=saved.get("site"),
             logical_lines=saved.get("logical_lines", False) or options.logical_lines,
             edit_pattern=saved.get("edit_pattern"),
+            control_actions=tuple(control) if control is not None else None,
         )
         cases = iter((("replay", case),))
         options.logical_lines = case.logical_lines
@@ -862,7 +932,8 @@ def main():
                 print(f"Seed {options.seed}, case {index}, family {family}, start {case.start}")
                 if endpoint == "closing" and not opening_failed:
                     print(f"Case {index - 1}, opening delimiter passed")
-            if not options.replay and case.delimiter_bytes is None and not case.history and case.edit_pattern is None:
+            if (not options.replay and case.delimiter_bytes is None and not case.history
+                and case.edit_pattern is None and case.control_actions is None):
                 if not options.save_replays:
                     print("Generated:", json.dumps(asdict(case), ensure_ascii=False))
 
@@ -891,6 +962,8 @@ def main():
             result = "failed history checks"
         elif case.edit_pattern is not None:
             result = "failed edit checks"
+        elif case.control_actions is not None:
+            result = "failed inline comparison"
         else:
             result = "differed"
         print(f"{failures} of {index} cases {result} (seed {options.seed})")

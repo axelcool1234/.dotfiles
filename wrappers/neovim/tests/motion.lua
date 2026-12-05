@@ -1215,6 +1215,21 @@ local cases = {
     end,
   },
   {
+    name = "queued search keys complete before repeating or continuing a macro",
+    run = function()
+      local lines = { "one tag", "two tag", "three tag", "four tag" }
+      reset_case(lines, 1, 0)
+      feed('"rQ/tag<CR>ndQ3gg"rq')
+      assert_equal(current_lines(), { "one tag", "two ", "three tag", "four " },
+        "recording and replaying a search followed by nd should delete the next match")
+
+      reset_case(lines, 1, 0)
+      feed('"rQ/tag<Esc>lQ3gg"rq')
+      assert_equal(current_lines(), lines, "cancelled search keys should leave the text alone")
+      assert_equal(vim.api.nvim_win_get_cursor(0), { 3, 1 }, "l should move from the restored cursor in the macro")
+    end,
+  },
+  {
     name = "backward search starts backward but n and N keep fixed directions",
     run = function()
       reset_case({ "alpha beta alpha gamma alpha" }, 1, 17)
@@ -2699,6 +2714,20 @@ local cases = {
       helix.select_register("a")
       helix.replay_macro()
       assert_equal(vim.api.nvim_win_get_cursor(0), { 2, 0 }, "q should replay the macro from the selected helix register")
+    end,
+  },
+  {
+    name = "uppercase macro registers are independent of native register contents",
+    run = function()
+      reset_case({ "one two three" }, 1, 0)
+      local saved = vim.fn.getreginfo("b")
+      vim.fn.setreg("b", "2l", "v")
+      feed('"BQwQ')
+      local macro, native = helix.read_register("B"), vim.fn.getreg("b")
+      vim.fn.setreg("b", saved)
+
+      assert_equal(macro, { "w" }, "an uppercase target should store only the recorded keys")
+      assert_equal(native, "2l", "the native register should be restored verbatim")
     end,
   },
   {

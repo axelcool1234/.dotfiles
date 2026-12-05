@@ -189,7 +189,9 @@ end
 
 local function macro_native_register(target)
   if target and target:match("^[%w]$") then
-    return target
+    -- Helix treats uppercase and lowercase registers as distinct names.
+    -- Use an overwriting native register for recording in either case.
+    return target:lower()
   end
 
   return macro_transport_register
@@ -639,6 +641,22 @@ local function finish_incremental_search(session, confirmed)
 end
 
 local incremental_search_group = vim.api.nvim_create_augroup("axelcool1234-helix-incremental-search", { clear = true })
+local finish_incremental_search_key = "<Plug>(HelixFinishIncrementalSearch)"
+
+vim.keymap.set("n", finish_incremental_search_key, function()
+  local session = incremental_search.active
+  if session and session.confirmed ~= nil then
+    finish_incremental_search(session, session.confirmed)
+  end
+end, { silent = true })
+
+vim.on_key(function(key)
+  local session = incremental_search.active
+  if session and vim.fn.getcmdtype() == session.cmdtype then
+    -- Native macros treat command-line Escape as Enter.
+    session.escaped = key == "\027"
+  end
+end, vim.api.nvim_create_namespace("axelcool1234-helix-search-input"))
 
 vim.api.nvim_create_autocmd("CmdlineChanged", {
   group = incremental_search_group,
@@ -673,15 +691,13 @@ vim.api.nvim_create_autocmd("CmdlineLeave", {
       return
     end
 
-    local confirmed = not vim.v.event.abort
-
-    if confirmed then
+    session.confirmed = not (vim.v.event.abort or session.escaped)
+    if not vim.v.event.abort then
       vim.v.event.abort = true
     end
 
-    vim.schedule(function()
-      finish_incremental_search(session, confirmed)
-    end)
+    -- Finish outside the command line's textlock, ahead of queued keys.
+    feedkeys(finish_incremental_search_key, "ni")
   end,
 })
 
@@ -706,7 +722,8 @@ local function start_incremental_search(direction)
   }
 
   vim.o.incsearch = false
-  feedkeys(cmdtype, "n")
+  -- Open the native prompt before the rest of a macro or a burst of input.
+  feedkeys(cmdtype, "ni")
 end
 
 function M.search_regex()
