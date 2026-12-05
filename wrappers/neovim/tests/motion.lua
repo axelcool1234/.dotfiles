@@ -777,6 +777,18 @@ local cases = {
     end,
   },
   {
+    name = "queued multi-insert keys apply backspace before later text",
+    run = function()
+      reset_case({ "é AX1 AX22", "👩‍💻 AX333" }, 1, 0)
+      helix.select_whole_buffer()
+      helix.select_regex_matches("AX[0-9]+")
+      helix.flip_selection_direction()
+      helix.rotate_selections("forward")
+      feed("i界x<BS>é<esc>")
+      assert_equal(current_lines(), { "é 界éAX1 界éAX22", "👩‍💻 界éAX333" }, "backspace should remove x before the final insert at every cursor")
+    end,
+  },
+  {
     name = "normal mode backspace is unmapped to a no-op",
     run = function()
       local backspace_map = vim.fn.maparg("<BS>", "n", false, true)
@@ -1120,6 +1132,20 @@ local cases = {
         end
         assert_equal(all_cursor_positions(), expected, "regex matches should respect grapheme columns and both selection edges")
       end
+    end,
+  },
+  {
+    name = "whole-buffer regex selection includes the last line and final newline",
+    run = function()
+      reset_case({ "é AX1", "👩‍💻 AX22" }, 1, 0)
+      vim.bo.endofline = true
+      helix.select_whole_buffer()
+      helix.select_regex_matches("AX[0-9]+")
+      assert_equal(selection_texts(), { "AX1", "AX22" }, "regex selection should reach the last physical line")
+
+      helix.select_whole_buffer()
+      helix.select_regex_matches("\\n")
+      assert_equal(selection_texts(), { "\n", "\n" }, "regex selection should include the terminal LF")
     end,
   },
   {
@@ -2698,13 +2724,13 @@ local cases = {
       helix.select_whole_buffer()
       helix.select_regex_matches("aa|bb|cc")
 
-      helix.rotate_selection_contents("forward")
+      feed("<A-)>")
       assert_equal(current_lines(), { "cc", "aa", "bb" }, "alt-) should rotate selected texts forward")
       assert_equal(selection_texts(), { "cc", "aa", "bb" }, "alt-) should keep selections on the rotated texts")
       assert_equal(vim.api.nvim_win_get_cursor(0), { 2, 1 }, "alt-) should move the primary selection with its original content")
       assert_equal(vim.g.helix_mode_label, "NORMAL", "rotating selection contents should not enter select mode")
 
-      helix.rotate_selection_contents("backward")
+      feed("<A-(>")
       assert_equal(current_lines(), { "aa", "bb", "cc" }, "alt-( should rotate selected texts backward")
       assert_equal(selection_texts(), { "aa", "bb", "cc" }, "alt-( should restore the original selected texts")
       assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 1 }, "alt-( should restore the original primary selection")

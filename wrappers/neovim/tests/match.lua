@@ -511,6 +511,24 @@ local cases = {
     end,
   },
   {
+    name = "Typst textobjects select arguments and function bodies",
+    run = function()
+      local diagram = '#diagram($ a hom("x", ->) $)'
+      reset_case({ diagram }, "typst", 1, diagram:find("hom", 1, true) - 1)
+      run_keys("mia")
+      assert_equal(selection_texts(), { '$ a hom("x", ->) $' }, "mia should find the containing math argument")
+
+      reset_case({ "#f(alpha, beta)" }, "typst", 1, 4)
+      run_keys("maa")
+      assert_equal(selection_texts(), { "alpha," }, "maa should include the argument's following comma")
+
+      local declaration = "#let f(x) = x + 1"
+      reset_case({ declaration }, "typst", 1, #declaration - 1)
+      run_keys("mif")
+      assert_equal(selection_texts(), { "x + 1" }, "mif should select the function body")
+    end,
+  },
+  {
     name = "mim no-op without surrounding pair",
     run = function()
       reset_case({ "some text here" }, "text", 1, 7)

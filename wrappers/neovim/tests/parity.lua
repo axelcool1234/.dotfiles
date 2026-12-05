@@ -279,7 +279,7 @@ local cases = {
     end,
   },
   {
-    name = "the final newline in a file is selectable and undoable",
+    name = "the final newline in a file is selectable, yankable, and undoable",
     run = function()
       with_text_file("one\n", function(file)
         feed("f<CR>")
@@ -293,6 +293,12 @@ local cases = {
         feed("U")
         vim.cmd.write()
         assert_equal(vim.fn.getfsize(file), 0, "redo should remove the final newline on disk")
+      end)
+
+      with_text_file("one\n", function()
+        feed('f<CR>;"zy')
+        assert_equal(selection_texts(), { "\n" }, "collapse on the final newline should isolate that cell")
+        assert_equal(helix.read_register("z"), { "\n" }, "y should store the final newline by itself")
       end)
 
       with_text_file("one", function()

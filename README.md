@@ -48,7 +48,6 @@
 - NVim Helix motions:
   - https://writewithharper.com/
   - vim-matchup (integrate with m* family motions?)
-  - Optional: Make `x` work how I prefer: when cursor is at the top, `x` extends upwards. When it's at the bottom, `x` extends downwards.
   - Optional: `<space>?` - maybe command palette?
   - Optional: Implement DAP stuff (overseer, neotest)
     - Implement `miT`/`maT` and `[T`/`]T`.
@@ -66,11 +65,6 @@
   - Not sure if possible: Implement `|`, `<A-|>`, `!`, `<A-!>`, `$`
   - `-` should open up oil
   - Replace lualine with custom status line (or customize lualine if that'd be easier)
-  - Note for ACTUAL Helix: `"a/` and then some text lets you search via `n` and `N` and assigns register `a` such contents.
-    Then, when you select some text and do `s` then some text, the `/` register is assigned said contents. However, the active
-    search register is seemingly unchanged, so `n` and `N` moves the primary cursor to the contents from register `a`. Not sure
-    if this is intended, but it is not how I have it implemented in Neovim. 
-  - I cannot highlight and yank the last newline in a file?
 
 ## Applying Changes
 

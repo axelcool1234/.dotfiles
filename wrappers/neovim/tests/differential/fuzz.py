@@ -2,6 +2,7 @@
 """Compare generated motion sequences against the Helix integration binary."""
 
 import argparse
+from collections import Counter
 from dataclasses import asdict, dataclass, replace
 import json
 from pathlib import Path
@@ -33,7 +34,20 @@ SELECTION_ACTIONS = ("v", "<A-;>", ";")
 FRAGMENTS = ("alpha", "b", "a_b", "éclair", "é", "∀", "パー", "👩‍💻", "...")
 SEPARATORS = (" ", "  ", "\t", ".!", "-", "")
 STARTS = ("fresh", "typed", "multi")
-HISTORY_TAIL = ("d", "u", "U", "u")
+UNDO_ROUNDTRIP = ("u", "U", "u")
+HISTORY_TAIL = ("d", *UNDO_ROUNDTRIP)
+EDIT_REPLACEMENTS = {
+    "d": lambda match: "",
+    "r界": lambda match: "界" * len(match[0]),
+    "i界x<backspace>é<esc>": lambda match: "界é" + match[0],
+    "a界<esc>": lambda match: match[0] + "界",
+    "c界<esc>": lambda match: "界",
+    "yp": lambda match: match[0] * 2,
+    "yP": lambda match: match[0] * 2,
+}
+EDIT_ROTATIONS = ("<A-)>", "<A-(>")
+EDIT_TARGET = "AX[0-9]+"
+EDIT_SELECTION_VARIANTS = ((), ("<A-;>",), (")",), ("<A-;>", ")"))
 SYMMETRIC = "\"'$`"
 PAIRS = (
     ("()", "("), ("[]", "["), ("{}", "{"), ("<>", "<lt>"), ("⟨⟩", "⟨"),
@@ -72,6 +86,7 @@ class Case:
     origin: str | None = None
     site: str | None = None
     logical_lines: bool = False
+    edit_pattern: str | None = None
 
     def endpoint(self):
         if self.delimiter_bytes:
@@ -220,6 +235,39 @@ def motion_cases(rng, family, case, index, starts):
         yield replace(case, start=start, primary_index=primary, cursor_byte=cursor, site=site)
 
 
+def edit_fixture(rng, index):
+    layout = index // (len(EDIT_REPLACEMENTS) + len(EDIT_ROTATIONS))
+    eol = "\r\n" if layout % 4 >= 2 else "\n"
+    counts = [rng.randint(1, 3) for _ in range(rng.randint(2, 4))]
+    targets = iter(rng.sample(range(10000), sum(counts)))
+    lines = []
+    for count in counts:
+        prefix = rng.choice(("", "\t", "é ", "👩‍💻 ", "∀ "))
+        lines.append(prefix + " | ".join(f"AX{next(targets)}" for _ in range(count)))
+    return eol.join(lines) + (eol if layout % 2 == 0 else "")
+
+
+def source_edit_pattern(rng, text):
+    words = Counter(re.findall(r"[A-Za-z_][A-Za-z_0-9]*", text))
+    candidates = [word for word, count in words.items() if 2 <= count <= 12 and len(word) > 1]
+    rng.shuffle(candidates)
+    folded = text.lower()
+    for word in candidates:
+        if words[word] == text.count(word) == folded.count(word.lower()):
+            return word
+    return None
+
+
+def edit_case(case, index, pattern):
+    if pattern is None:
+        raise ValueError(f"No repeated edit target in {case.filename}")
+    operations = tuple(EDIT_REPLACEMENTS) if case.filename else (*EDIT_REPLACEMENTS, *EDIT_ROTATIONS)
+    operation = operations[index % len(operations)]
+    setup = EDIT_SELECTION_VARIANTS[index % len(EDIT_SELECTION_VARIANTS)]
+    actions = ("%", f"s{pattern}<ret>", *setup, operation, *UNDO_ROUNDTRIP)
+    return replace(case, actions=actions, edit_pattern=pattern)
+
+
 def generate_cases(rng, families, starts, options):
     files = [(path.name, path.read_bytes().decode("utf-8")) for path in options.file or ()]
     file_count = len(files or options.language or ()) or 1
@@ -232,6 +280,8 @@ def generate_cases(rng, families, starts, options):
         elif options.language:
             language = options.language[file_index]
             filename, text = synthesize(rng, language)
+        elif family == "edits":
+            filename, text = None, edit_fixture(rng, index)
         elif family == "brackets":
             filename, text = None, "a({ [b] (c) }) '[(]' \"(x)\" $a + b$\nd(e[f{g}])\n"
         else:
@@ -239,6 +289,9 @@ def generate_cases(rng, families, starts, options):
         case = Case(text, (), filename=filename, lsp=options.lsp, logical_lines=options.logical_lines)
         if family == "endpoints":
             generated = generate_endpoints(case, language, family_index)
+        elif family == "edits":
+            pattern = source_edit_pattern(rng, text) if filename else EDIT_TARGET
+            generated = (edit_case(case, index, pattern),)
         else:
             if filename and family != "brackets" and "fresh" in starts:
                 case = replace(case, cursor_byte=source_cursor(rng, text))
@@ -273,11 +326,18 @@ def generate_corpus_cases(rng, families, starts, options):
                     continue
                 if "multi" in starts and not has_two_physical_lines(text):
                     continue
-                sites, pairs = syntax_landmarks(path, data, options.nvim, snapshot)
-                if not (pairs if family == "endpoints" else sites):
-                    continue
-                inspected[path] = (text, sites, pairs)
-            text, sites, pairs = inspected[path]
+                if family == "edits":
+                    pattern = source_edit_pattern(rng, text)
+                    if pattern is None:
+                        continue
+                    sites, pairs = {}, {}
+                else:
+                    pattern = None
+                    sites, pairs = syntax_landmarks(path, data, options.nvim, snapshot)
+                    if not (pairs if family == "endpoints" else sites):
+                        continue
+                inspected[path] = (text, sites, pairs, pattern)
+            text, sites, pairs, pattern = inspected[path]
             paths.insert(0, path)
             break
         else:
@@ -288,6 +348,8 @@ def generate_corpus_cases(rng, families, starts, options):
         if family == "endpoints":
             bounds, kind = select_site(rng, pairs, visits)
             generated = endpoint_cases(replace(case, site=kind), bounds, family_index)
+        elif family == "edits":
+            generated = (edit_case(case, index, pattern),)
         else:
             cursor, kind = select_site(rng, sites, visits)
             if "fresh" in starts:
@@ -347,7 +409,8 @@ def differences(case, helix, neovim):
             if any(a[field] != b[field] for a, b in zip(left, right)):
                 fields.append(field)
     edits = any(
-        action == "d" or action.lstrip("0123456789").startswith(("mdm", "mrm"))
+        action in EDIT_REPLACEMENTS or action.lstrip("0123456789") in EDIT_ROTATIONS
+        or action.lstrip("0123456789").startswith(("mdm", "mrm"))
         for action in case.actions
     )
     for name, state in (("Helix", helix), ("Neovim", neovim)):
@@ -418,6 +481,9 @@ def run_editors(case, options, directory):
 
 
 def compare(case, options, directory, setup_cache):
+    if case.edit_pattern is not None:
+        return compare_edits(case, options, directory)
+
     if case.start != "fresh" or case.cursor_byte is not None or case.filename:
         # Verify the shared starting selection before judging the tested keys.
         setup = replace(case, actions=())
@@ -463,6 +529,56 @@ def compare_history(case, options, directory):
 
     if deleted[0]["text"] != deleted[1]["text"]:
         return ("after deletion: text differs. Both undo checkpoints restored the original.",), *deleted
+    return (), *current
+
+
+def compare_edits(case, options, directory):
+    edit_index = len(case.actions) - len(UNDO_ROUNDTRIP) - 1
+    setup = case.actions[:edit_index]
+    selected = run_editors(replace(case, actions=setup), options, directory)
+    backward = "<A-;>" in setup
+    expected_ranges = []
+    matches = list(re.finditer(case.edit_pattern, case.text))
+    for match in matches:
+        start, end = (len(case.text[:index].encode("utf-8")) for index in match.span())
+        expected_ranges.append((end, start, start) if backward else (start, end, end - 1))
+    primary = int(")" in setup)
+    failures = []
+    for name, state in zip(("Helix", "Neovim"), selected):
+        ranges = [(entry["anchor"], entry["head"], entry["cursor"]) for entry in state["ranges"]]
+        if ranges != expected_ranges or state["primary_index"] != primary or state["mode"] != "normal":
+            failures.append(f"after selection: {name} should select {len(expected_ranges)} matches with primary {primary + 1}")
+        if state["text"] != case.text:
+            failures.append(f"after selection: {name} changed text during setup")
+    if failures:
+        return tuple(failures), *selected
+
+    operation = case.actions[edit_index]
+    if operation in EDIT_ROTATIONS:
+        contents = [match[0] for match in matches]
+        shift = -1 if operation == "<A-)>" else 1
+        replacements = iter(contents[shift:] + contents[:shift])
+        edited = re.sub(case.edit_pattern, lambda _: next(replacements), case.text)
+    else:
+        edited = re.sub(case.edit_pattern, EDIT_REPLACEMENTS[operation], case.text)
+    checkpoints = (("edit", edited), ("first undo", case.text), ("redo", edited), ("second undo", case.text))
+    helix_suffix = ""
+    if operation == "a界<esc>" and matches[-1].end() == len(case.text):
+        # Helix's append_mode can add a line ending to make space at EOF.
+        line_ending = re.search(r"\r?\n", case.text)
+        helix_suffix = line_ending[0] if line_ending else "\n"
+    for end, (checkpoint, expected) in enumerate(checkpoints, edit_index + 1):
+        current = run_editors(replace(case, actions=case.actions[:end]), options, directory)
+        if checkpoint == "edit" and current[0]["text"] == edited:
+            helix_suffix = ""
+        helix_expected = expected + helix_suffix if checkpoint in ("edit", "redo") else expected
+        failures = tuple(
+            f"after {checkpoint}: {name} text differs from the expected bytes"
+            for name, state, text in zip(("Helix", "Neovim"), current, (helix_expected, expected))
+            if state["text"] != text
+        )
+        if failures:
+            return failures, *current
     return (), *current
 
 
@@ -528,6 +644,18 @@ def validate_case(case):
         case.history and (not case.filename or case.delimiter_bytes or case.actions[-4:] != HISTORY_TAIL)
     ):
         raise ValueError("History replays need a source filename and must end in d, u, U, u")
+    if case.edit_pattern is not None:
+        pattern = case.edit_pattern
+        if not isinstance(pattern, str) or not (pattern == EDIT_TARGET or re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", pattern)):
+            raise ValueError("Edit replays require a literal source word or the generated edit pattern")
+        if (
+            case.start != "fresh" or case.cursor_byte is not None or case.history or case.delimiter_bytes
+            or len(case.actions) < 6 or case.actions[:2] != ("%", f"s{pattern}<ret>")
+            or case.actions[2:-4] not in EDIT_SELECTION_VARIANTS
+            or case.actions[-4] not in (*EDIT_REPLACEMENTS, *EDIT_ROTATIONS) or case.actions[-3:] != UNDO_ROUNDTRIP
+            or len(re.findall(pattern, case.text)) < 2
+        ):
+            raise ValueError("Edit replays require a fresh start, multiple matches, an edit, and u, U, u")
     if type(case.logical_lines) is not bool:
         raise ValueError("Replay logical_lines must be a boolean")
     if any(value is not None and not isinstance(value, str) for value in (case.origin, case.site)):
@@ -613,7 +741,7 @@ def main():
     parser.add_argument("--nvim", default="nvim")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--cases", type=int, default=32)
-    parser.add_argument("--family", choices=(*MOTIONS, "endpoints", "history"))
+    parser.add_argument("--family", choices=(*MOTIONS, "endpoints", "history", "edits"))
     parser.add_argument("--start", choices=(*STARTS, "all"), default="fresh")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--file", action="append", type=Path, help="sample a UTF-8 source file, repeatable")
@@ -641,6 +769,8 @@ def main():
         not (options.language or options.corpus) or options.start != "fresh"
     ):
         parser.error("--family endpoints requires --language or --corpus and a fresh start")
+    if options.family == "edits" and not options.replay and options.start != "fresh":
+        parser.error("--family edits builds its own multicursor setup from a fresh start")
     if options.lsp and not (has_source or options.replay):
         parser.error("--lsp requires a source file")
     options.helix = executable(options.helix)
@@ -686,6 +816,7 @@ def main():
             origin=saved.get("origin"),
             site=saved.get("site"),
             logical_lines=saved.get("logical_lines", False) or options.logical_lines,
+            edit_pattern=saved.get("edit_pattern"),
         )
         cases = iter((("replay", case),))
         options.logical_lines = case.logical_lines
@@ -731,7 +862,7 @@ def main():
                 print(f"Seed {options.seed}, case {index}, family {family}, start {case.start}")
                 if endpoint == "closing" and not opening_failed:
                     print(f"Case {index - 1}, opening delimiter passed")
-            if not options.replay and case.delimiter_bytes is None and not case.history:
+            if not options.replay and case.delimiter_bytes is None and not case.history and case.edit_pattern is None:
                 if not options.save_replays:
                     print("Generated:", json.dumps(asdict(case), ensure_ascii=False))
 
@@ -758,6 +889,8 @@ def main():
             result = "failed endpoint checks"
         elif case.history:
             result = "failed history checks"
+        elif case.edit_pattern is not None:
+            result = "failed edit checks"
         else:
             result = "differed"
         print(f"{failures} of {index} cases {result} (seed {options.seed})")

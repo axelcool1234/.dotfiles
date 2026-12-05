@@ -289,6 +289,18 @@ deletion. It also reports when the editors delete different text even
 though both undo cleanly. Use this family on real files to exercise edits
 around Unicode, indentation, and multiline syntax.
 
+`--family edits` selects repeated matches with `%` and `s` and verifies the
+byte ranges, cursor direction, and primary before editing. Each editor is
+checked against the expected bytes after the edit, undo, redo, and second
+undo. Cases exercise insert with Backspace, append, change, delete, replace,
+and yank/paste.
+Generated buffers also rotate distinct selection contents with `Alt+(` and
+`Alt+)`. Use 36 generated cases to cover each command with LF and CRLF and a
+present or absent final newline. With `--file`, `--language`, or `--corpus`,
+the runner selects repeated literal words in source. Use `--lsp` to repeat
+the checks with the language server active. A saved replay runs the same
+checks and reports the first failing checkpoint.
+
 When useful, port behavioral cases from:
 
 - `~/Projects/helix/helix-term/tests/test/movement.rs`

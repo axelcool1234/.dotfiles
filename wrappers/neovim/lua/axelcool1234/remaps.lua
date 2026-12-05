@@ -562,6 +562,8 @@ local keys = {
   { "Ensure all selections face forward", "<A-S-;>", helix.ensure_forward_selection_direction },
   { "Rotate selections backward", "(", function() helix.rotate_selections("backward") end },
   { "Rotate selections forward", ")", function() helix.rotate_selections("forward") end },
+  { "Rotate selection contents backward", "<A-(>", function() helix.rotate_selection_contents("backward") end },
+  { "Rotate selection contents forward", "<A-)>", function() helix.rotate_selection_contents("forward") end },
   { "Rotate selection contents backward", "<A-S-9>", function() helix.rotate_selection_contents("backward") end },
   { "Rotate selection contents forward", "<A-S-0>", function() helix.rotate_selection_contents("forward") end },
   { "Join selected lines", "J", function() helix.join_selections(false) end },

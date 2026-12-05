@@ -9,6 +9,11 @@ behavior around the inserted delimiters. For clone commands such as `C` or
 preserve each range's preferred display column across short or wide-character
 lines. Collapsing a selection with `;` resets the goal to the current column.
 
+A present final newline is selectable and yankable. From the text on the
+last line, `f<ret>` selects through it, `;` collapses to the newline cell,
+and `y` yanks that cell. On LF files, `% s\n<ret>` visibly selects the newline
+markers throughout the file, including the final one.
+
 ## Matching and surrounds
 
 Prefer the innermost pair containing the cursor for syntax-backed matching.
@@ -33,6 +38,25 @@ the same grapheme.
 
 These decisions apply when comparing against the pinned Helix version. Use the
 starting selection and actual target to identify the behavior in a replay.
+
+### Search registers
+
+- `s` makes the register it writes the active search register in Neovim.
+  On `alpha beta alpha beta`, run `"a/alpha<ret>`, then `% sbeta<ret>`.
+  Both editors keep `alpha` in register `a` and write `beta` to `/`.
+  Neovim's `n` and `N` follow `beta` because `s` made `/` active. Helix
+  continues searching for `alpha` because the earlier `/` command left `a`
+  active. The Neovim behavior is intentional. An explicit `"an` or `"aN`
+  still uses the pattern in `a`.
+
+### Append at EOF
+
+- `a` preserves an unterminated final line in Neovim. With `AX1` and `AX2`
+  on separate lines and no trailing newline, `% sAX[0-9]+<ret> a!<esc>`
+  appends `!` to both selections. Helix also adds a final line ending when
+  the last selection reaches EOF. Neovim can append there while preserving
+  the file's ending. The edit fuzzer checks that each editor undoes back to
+  the original bytes and redoes its own append.
 
 ### Counted matching
 
@@ -68,6 +92,19 @@ starting selection and actual target to identify the behavior in a replay.
   preceding comment also reverses the range in Helix. A later `<A-a>` inherits
   the direction preserved by the missed jump.
 - `<A-p>` at the first Markdown heading keeps the current selection when no
-  previous sibling exists. Helix can select the entire document there. A
-  sibling motion stays within its sibling scope. Use `<A-o>` to expand to
-  an ancestor.
+  previous sibling exists. Helix can select the entire document there. The
+  same difference occurs on the first text node in Typst, where `<A-p> d`
+  can delete the whole document in Helix. Keep the current selection when
+  traversal finds no sibling. Use `<A-o>` to expand to an ancestor.
+- In the Lean fixture, `<A-n>` from the comment before the final expression
+  in a definition selects that expression in Neovim. Helix can select the
+  entire file there. Prefer moving to the expression over expanding the scope.
+
+### Shrinking a selection
+
+- `<A-i>` restores the previous range after `<A-o>`. Without expansion
+  history, it can shrink to a child wholly inside the current selection.
+  A lone cursor stays on its current cell. In a Lean `let values := …`
+  declaration, starting on the `l` of `let` and pressing `<A-i>` can select
+  `values` in Helix. Neovim keeps `l` selected so a shrink command never
+  grows the range or moves it to an unrelated token.

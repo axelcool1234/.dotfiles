@@ -56,6 +56,10 @@ function M.matches(buffer, entry, compiled)
   -- context. The ending column assertion bounds consuming matches, allowing
   -- greedy patterns to backtrack at the selection's exclusive end.
   local lines = vim.api.nvim_buf_get_lines(buffer, from.row - 1, to.row, false)
+  if to.row > position.line_count(buffer) then
+    -- The boundary after the final LF is on a logical empty row.
+    lines[#lines + 1] = ""
+  end
   local offsets, offset = {}, 0
   for index, line in ipairs(lines) do
     offsets[index] = offset

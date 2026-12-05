@@ -271,32 +271,6 @@ function M.new(opts)
     return ranges
   end
 
-  local function apply_session_backspace(session)
-    if insert.session ~= session or not session.active or vim.api.nvim_get_current_buf() ~= session.buffer then
-      return
-    end
-
-    local ranges = backspace_ranges(session)
-    if #ranges == 0 then
-      return
-    end
-
-    session.applying = true
-    local points = apply_ranges(ranges, {})
-    if points[session.primary_index] then
-      state_module.move_cursor_to_pos(points[session.primary_index])
-    end
-    session.synced_lines = vim.deepcopy(session_text_lines(session))
-    refresh_session_preview(session)
-    session.applying = false
-  end
-
-  local function handle_session_backspace(session)
-    vim.schedule(function()
-      apply_session_backspace(session)
-    end)
-  end
-
   local function sync_session_text(session)
     if not session.active or vim.api.nvim_get_current_buf() ~= session.buffer then
       return
@@ -314,6 +288,28 @@ function M.new(opts)
       session.synced_lines = vim.deepcopy(primary_lines)
     end
 
+    refresh_session_preview(session)
+    session.applying = false
+  end
+
+  local function apply_session_backspace(session)
+    if insert.session ~= session or not session.active or vim.api.nvim_get_current_buf() ~= session.buffer then
+      return
+    end
+
+    -- Queued insert keys can reach Backspace before TextChangedI runs.
+    sync_session_text(session)
+    local ranges = backspace_ranges(session)
+    if #ranges == 0 then
+      return
+    end
+
+    session.applying = true
+    local points = apply_ranges(ranges, {})
+    if points[session.primary_index] then
+      state_module.move_cursor_to_pos(points[session.primary_index])
+    end
+    session.synced_lines = vim.deepcopy(session_text_lines(session))
     refresh_session_preview(session)
     session.applying = false
   end
@@ -440,7 +436,7 @@ function M.new(opts)
 
     for _, lhs in ipairs(session.insert_keymaps) do
       vim.keymap.set("i", lhs, function()
-        handle_session_backspace(session)
+        apply_session_backspace(session)
       end, {
         buffer = session.buffer,
         noremap = true,
