@@ -1,7 +1,8 @@
 # Return the first usable extern definition. Structured sources run first,
 # followed by documentation and the executable's help when available.
 def generate [nu_bin: path, command: record]: nothing -> string {
-  let sources = [carapace fish zsh man] ++ (if $command.hasExecutable { [help] } else { [] })
+  let defaults = [carapace fish zsh man] ++ (if $command.hasExecutable { [help] } else { [] })
+  let sources = $command.sources | default $defaults
   for source in $sources {
     # Each provider gets its own timeout because a completion script or an
     # executable's help may hang. A failure allows the next provider to run.

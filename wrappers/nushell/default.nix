@@ -10,6 +10,7 @@
 let
   enableKittyScrollbackCommandEdit = hostVars.terminal == "kitty" && hostVars.editor == "neovim";
   kittyScrollbackKitten = "${pkgs.vimPlugins.kitty-scrollback-nvim}/python/kitty_scrollback_nvim.py";
+  nixIndex = inputs.nix-index-database.packages.${system}.nix-index-with-db;
 
   # The vendor autoload file from zoxide's package supplies Tab completions.
   # This generated init script supplies the z and zi commands and tracking hook.
@@ -30,14 +31,27 @@ in
       cargo = null;
       fd = pkgs.fd;
       fzf = pkgs.fzf;
+      gh = pkgs.gh;
       git = pkgs.git;
       jj = pkgs.jujutsu;
+      lorri = pkgs.lorri;
       nh = pkgs.nh;
+      niri = pkgs.niri;
       nix = pkgs.nix;
+      nix-init = pkgs.nix-init;
+      nix-locate = pkgs.nix-index;
+      nix-tree = pkgs.nix-tree;
+      nom = pkgs.nix-output-monitor;
       rg = pkgs.ripgrep;
       yazi = pkgs.yazi;
       zoxide = pkgs.zoxide;
     };
+
+    # Lorri's man page lists the top-level flags. Help supplies the subcommands.
+    completionSources.lorri = [
+      "help"
+      "man"
+    ];
 
     # These programs need to be on PATH when running the standalone wrapper too.
     runtimePkgs = [
@@ -52,6 +66,7 @@ in
       # Nix assembles this as config.nu. Nushell loads the generated externs
       # first, then runs this section, then loads the usual autoload files.
       use ${./hinter.nu} [autosuggest cycle-autosuggestion]
+      use ${./nix-completions.nu} complete-local-flake
       source ${zoxideInit}
 
       # Resolve the login name and short hostname once. The prompt closure runs
@@ -66,8 +81,8 @@ in
           "" => '~',
           $relative => (['~' $relative] | path join)
         }
-        # Match Fish's bright green user and green directory. Reset the style
-        # for the host so it uses the terminal's foreground color.
+        # Match Fish's bright green user and green directory. Named ANSI colors
+        # follow Kitty's live palette, and reset uses its default foreground.
         if (config use-colors) {
           $"(ansi light_green)($username)(ansi reset)@($hostname) (ansi green)($directory)(ansi reset)"
         } else {
@@ -85,6 +100,7 @@ in
 
       $env.config.show_banner = false
       $env.config.edit_mode = 'helix'
+      $env.config.hooks.command_not_found = (source ${nixIndex}/etc/profile.d/command-not-found.nu)
 
       # SQLite stores the directory alongside each command. The custom hinter
       # ranks this history and uses completion candidates when history runs out.
@@ -103,11 +119,28 @@ in
 
       # Tab can call Carapace for external completions. The hinter sets a scoped
       # marker when checking flags to keep Carapace off the repaint path.
-      # place.command contains the words of the active command, even in a pipe.
-      $env.config.completions.external.completer = {|place|
+      $env.config.completions.external.completer = {|token, place|
         if $env.DOTFILES_NU_AUTOSUGGESTING? == '1' or ($place.command | is-empty) { return null }
+
+        # A generated extern can report its whole command name in the first
+        # slot, such as "nix build". Expand that slot for Nix's CLI completers.
+        let head = $place.command.0
+        let words = if $head =~ '^(nix|nom|nh) ' {
+          ($head | split row ' ') | append ($place.command | skip 1)
+        } else { $place.command }
+        if $words.0 in [nix nom nh] {
+          let candidates = try {
+            complete-local-flake $token $words ${lib.getExe pkgs.nix} ${lib.getExe' pkgs.coreutils "timeout"}
+          }
+          if $candidates != null { return $candidates }
+        }
+
+        # The nom subcommands forward these arguments directly to Nix.
+        let args = if $words.0 == 'nom' and $words.1? in [build shell develop] {
+          [nix] | append ($words | skip 1)
+        } else { $words }
         try {
-          ^${lib.getExe pkgs.carapace} $place.command.0 nushell ...$place.command | from json
+          ^${lib.getExe pkgs.carapace} $args.0 nushell ...$args | from json
         }
       }
 

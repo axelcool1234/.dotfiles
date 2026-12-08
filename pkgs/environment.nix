@@ -25,6 +25,7 @@ let
     pkgs.fd          # Search files themselves
     pkgs.fzf         # Fuzzy finder
     selfPkgs.git     # Version control
+    pkgs.gh          # GitHub CLI
     selfPkgs.jujutsu # Version control
     selfPkgs.jjui    # Jujutsu TUI
     selfPkgs.harness # Default LLM harness

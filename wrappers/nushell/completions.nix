@@ -1,5 +1,6 @@
 {
   completionPackages,
+  completionSources,
   lib,
   nushell,
   pkgs,
@@ -38,6 +39,7 @@ pkgs.runCommand "nushell-completions"
       lib.mapAttrsToList (name: package: {
         inherit name;
         hasExecutable = package != null;
+        sources = completionSources.${name} or null;
       }) completionPackages
     );
     MANPATH = "${sources}/share/man";

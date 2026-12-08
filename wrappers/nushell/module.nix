@@ -11,7 +11,7 @@ let
   completions = import ./completions.nix {
     inherit lib pkgs;
     nushell = config.package;
-    inherit (config) completionPackages;
+    inherit (config) completionPackages completionSources;
   };
 in
 {
@@ -27,6 +27,22 @@ in
       A package contributes its completion files, man pages, and executable.
       Use null to generate from installed completion specifications alone.
     '';
+  };
+
+  options.completionSources = lib.mkOption {
+    type = lib.types.attrsOf (
+      lib.types.listOf (
+        lib.types.enum [
+          "carapace"
+          "fish"
+          "zsh"
+          "man"
+          "help"
+        ]
+      )
+    );
+    default = { };
+    description = "Override the ordered sources for individual generated completions by command name.";
   };
 
   config = lib.mkIf hasCompletions {
