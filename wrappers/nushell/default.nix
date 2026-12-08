@@ -51,7 +51,7 @@ in
     "config.nu".content = ''
       # Nix assembles this as config.nu. Nushell loads the generated externs
       # first, then runs this section, then loads the usual autoload files.
-      use ${./hinter.nu} autosuggest
+      use ${./hinter.nu} [autosuggest cycle-autosuggestion]
       source ${zoxideInit}
 
       # Resolve the login name and short hostname once. The prompt closure runs
@@ -90,6 +90,16 @@ in
       # ranks this history and uses completion candidates when history runs out.
       $env.config.history.file_format = 'sqlite'
       $env.config.hinter.closure = {|context| autosuggest $context }
+
+      $env.config.completions.persistent_menus = true
+
+      # Host commands also pass through pre_execution. Keep the selection for
+      # the cycle binding and clear it when a different command runs.
+      $env.config.hooks.pre_execution ++= [{||
+        if not ((commandline) | str starts-with 'cycle-autosuggestion ') {
+          hide-env --ignore-errors DOTFILES_NU_HINT_CYCLE DOTFILES_NU_HISTORY_CYCLE
+        }
+      }]
 
       # Tab can call Carapace for external completions. The hinter sets a scoped
       # marker when checking flags to keep Carapace off the repaint path.
@@ -161,8 +171,8 @@ in
         }
       }
 
-      # Carry over Ctrl+J for jjui and the Fish direction of Ctrl+N / Ctrl+P.
-      # Reedline searches by prefix when the caret is at the end of the draft.
+      # Ctrl+N / Ctrl+P move through menu items first, then through inline
+      # hints for a draft or through history from an empty prompt.
       $env.config.keybindings ++= [
         {
           name: resume_frozen_job
@@ -182,18 +192,18 @@ in
           event: {send: executehostcommand, cmd: 'jjui'}
         }
         {
-          name: history_back
+          name: next_suggestion
           modifier: control
           keycode: char_n
-          mode: [emacs vi_insert helix_insert]
-          event: {send: previoushistory}
+          mode: [emacs vi_insert helix_insert helix_normal helix_select]
+          event: {until: [{send: menunext} {send: executehostcommand, cmd: 'cycle-autosuggestion 1'}]}
         }
         {
-          name: history_forward
+          name: previous_suggestion
           modifier: control
           keycode: char_p
-          mode: [emacs vi_insert helix_insert]
-          event: {send: nexthistory}
+          mode: [emacs vi_insert helix_insert helix_normal helix_select]
+          event: {until: [{send: menuprevious} {send: executehostcommand, cmd: 'cycle-autosuggestion -1'}]}
         }
       ]
     '';
