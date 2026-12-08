@@ -98,9 +98,9 @@ def runLesson (source path request : String) : IO Unit := do
             let label ← readLabel label.toString
             cards := cards.push { id := s!"card-{cards.size + 1}", label, term := termSource source term }
             lastCard := some (start, state)
-          else if marker == "focus" || marker == "focus reduce" then
+          else if #["focus", "focus step", "focus reduce"].contains marker then
             if focus.isSome then throw (IO.userError "The lesson can contain one focus marker.")
-            let mode := if marker == "focus" then "check" else "reduce"
+            let mode := (marker.dropPrefix? "focus ").map (·.toString) |>.getD "check"
             focus := some (focusProbe source term mode, term)
             focusScope := some (start, state)
           else

@@ -107,8 +107,8 @@ def validModuleName (name : String) : Bool :=
         rest.all (fun c => c.isAlphanum || c == '_' || c == '\'')
 
 def validateProbe (p : Probe) : Except String Unit := do
-  unless #["check", "reduce", "evaluate"].contains p.mode do
-    throw "Mode must be check, reduce, or evaluate."
+  unless #["check", "step", "reduce", "evaluate"].contains p.mode do
+    throw "Mode must be check, step, reduce, or evaluate."
   for term in #[p.term] ++ p.argument.toArray do
     if term.trimAscii.isEmpty || term.utf8ByteSize > 32768 then
       throw "Each term must contain between 1 and 32768 UTF-8 bytes."
@@ -126,7 +126,7 @@ def decodeSession (raw : String) : Except String Session := do
     validateProbe { term := card.term }
   if let some focus := session.focus then
     validateProbe focus
-    if focus.mode == "evaluate" then throw "Use check or reduce for a watched focus."
+    if focus.mode == "evaluate" then throw "Use check, step, or reduce for a watched focus."
   return session
 
 def commandFor (id : String) (probe : Probe) : String :=

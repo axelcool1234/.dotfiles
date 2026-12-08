@@ -115,6 +115,12 @@ button.primary { background: var(--accent); color: var(--accent-text); border-co
 .binding { padding: .1rem .26rem; border-radius: 4px; background: var(--surface); overflow-wrap: anywhere; }
 .elaborated { display: block; margin-top: .35rem; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; font-size: .78rem; }
 .evaluation button { margin-top: .4rem; }
+.subterm { cursor: pointer; border-radius: 3px; }
+.subterm:hover, .subterm:focus-visible { background: var(--accent-bg); outline: 1px solid var(--accent); }
+.subterm.selected { background: var(--accent-bg); color: var(--accent); }
+#subterm-hint { margin-top: .3rem; }
+#subterm-selection { margin-top: .45rem; background: var(--surface); border-radius: 8px; padding: .55rem; }
+#subterm-type { margin-top: .18rem; color: var(--accent); }
 .context { margin-top: 1rem; padding-top: .55rem; border-top: 1px solid var(--line); }
 .context summary { color: var(--muted); cursor: pointer; font-size: .9rem; }
 .context code, .context pre { display: block; margin: .5rem 0 0; overflow-wrap: anywhere; }

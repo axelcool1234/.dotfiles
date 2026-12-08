@@ -22,8 +22,92 @@ structure ApplicationView where
   assignments : Array Assignment
   deriving ToJson
 
+structure SubtermView where
+  start : Nat
+  stop : Nat
+  type : String
+  reusable : Bool
+  deriving ToJson
+
+structure ReductionView where
+  text : String
+  subterms : Array SubtermView
+  changed : Bool
+  deriving ToJson
+
 def display (e : Expr) : MetaM String := do
   return (← ppExpr (← instantiateMVars e)).pretty
+
+private def reduceHeadProjection (e : Expr) : MetaM (Option Expr) := do
+  let some value ← reduceProj? e.getAppFn | return none
+  return some (mkAppN value e.getAppArgs).headBeta
+
+private def reduceHeadStep (e : Expr) : MetaM (Option Expr) := do
+  let e := e.consumeMData
+  if let .letE _ _ value body _ := e.getAppFn then
+    return some (mkAppN (body.instantiate1 value) e.getAppArgs)
+  let beta := e.headBeta
+  if beta != e then return some beta
+  if let some result ← reduceHeadProjection e then return some result
+  if let some result ← reduceRecMatcher? e then return some result
+  let some unfolded ← unfoldDefinition? e | return none
+  return some ((← reduceHeadProjection unfolded).getD unfolded)
+
+private def reduceStep (expression : Expr) : MetaM (Option Expr) := do
+  let original ← display expression
+  let mut current := expression
+  for _ in [:8] do
+    let some next ← reduceHeadStep current | return none
+    if next == current then return none
+    if (← display next) != original then return some next
+    current := next
+  return none
+
+private structure SubtermState where
+  offset : Nat := 0
+  subterms : Array SubtermView := #[]
+
+private def termInfo? : Info → Option TermInfo
+  | .ofTermInfo info => some info
+  | .ofDelabTermInfo info => some info.toTermInfo
+  | _ => none
+
+open Lean.Widget in
+private partial def collectSubterms (infos : SubExpr.PosMap Info) (outerScope : LocalContext) :
+    TaggedText (Nat × Nat) → StateRefT SubtermState MetaM Unit
+  | .text text => modify fun state => { state with offset := state.offset + text.length }
+  | .append parts => parts.forM (collectSubterms infos outerScope)
+  | .tag (tag, _) child => do
+    let start := (← get).offset
+    collectSubterms infos outerScope child
+    let state ← get
+    if state.offset == start || state.subterms.size >= 160 then return
+    let some info := (infos.get? tag).bind termInfo? | return
+    let view ← liftM <| withLCtx info.lctx {} do
+      try
+        let expr ← instantiateMVars info.expr
+        let type ← instantiateMVars (← inferType expr)
+        let free := collectFVars (collectFVars {} expr) type
+        let reusable := !expr.hasExprMVar && !type.hasExprMVar &&
+          free.fvarIds.all (fun id => (outerScope.find? id).isSome)
+        return some { start, stop := state.offset, type := ← display type, reusable : SubtermView }
+      catch _ => return none
+    if let some view := view then
+      modify fun state => { state with subterms := state.subterms.push view }
+
+private def describeReduction (expression : Expr) (mode : String) : MetaM (Option ReductionView) := do
+  let reduced ← match mode with
+    | "step" => reduceStep expression
+    | "reduce" => some <$> Meta.reduce expression (explicitOnly := false) (skipTypes := false)
+    | _ => return none
+  let value := reduced.getD expression
+  let printed ← ppExprWithInfos value
+  let tagged := Widget.TaggedText.prettyTagged printed.fmt
+  let text := tagged.stripTags
+  let subterms ← if text.length <= 32768 then
+      pure (← (collectSubterms printed.infos (← getLCtx) tagged).run {}).2.subterms
+    else pure #[]
+  return some { text, subterms, changed := value != expression }
 
 def describeType (e : Expr) : MetaM TypeView := do
   let text ← display e
@@ -88,16 +172,15 @@ def inspectTerm (key mode : String) (showApplication : Bool) (source : Option St
       if expression.hasSorry then throwError "Lean recovered with a `sorry` placeholder."
       let type ← describeType (← inferType expression)
       let application ← if showApplication then describeApplication expression else pure none
-      let reduced ← if mode == "reduce" then
-          some <$> (display (← Meta.reduce expression (explicitOnly := false) (skipTypes := false)))
-        else pure none
+      let reduction ← describeReduction expression mode
       return [
         ("ok", toJson true),
         ("term", toJson (← display expression)),
         ("source", toJson source),
         ("type", toJson type),
         ("application", toJson application),
-        ("reduced", toJson reduced)
+        ("reduced", toJson (reduction.map (·.text))),
+        ("reduction", toJson reduction)
       ]
     emit key fields
     if mode == "evaluate" then

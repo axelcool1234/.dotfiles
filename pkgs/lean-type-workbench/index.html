@@ -45,6 +45,7 @@
           <div class="controls">
             <button type="button" id="apply">Apply…</button>
             <button type="button" id="swap" hidden>Swap inputs</button>
+            <button type="button" id="step">Step</button>
             <button type="button" id="reduce">Reduce</button>
             <button type="button" id="evaluate">Evaluate</button>
             <button type="button" id="edit">Copy &amp; edit</button>
@@ -73,6 +74,16 @@
           <section id="evaluation" class="evaluation" hidden>
             <h3 id="evaluation-title">Normal form</h3>
             <pre id="evaluation-output" aria-live="polite"></pre>
+            <p id="subterm-hint" class="hint" hidden>Select a subterm to see its type.</p>
+            <div id="subterm-selection" hidden>
+              <h3>Selected subterm</h3>
+              <pre id="subterm-source"></pre>
+              <div id="subterm-type" class="type"></div>
+              <div class="controls">
+                <button type="button" id="subterm-parent">Select enclosing term</button>
+                <button type="button" id="keep-subterm">Add subterm</button>
+              </div>
+            </div>
             <button type="button" id="keep-reduction" hidden>Add normal form</button>
           </section>
         </div>

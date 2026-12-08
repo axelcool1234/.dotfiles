@@ -3,9 +3,10 @@
 const ui = Object.fromEntries([
   "title", "connection", "session-error", "board", "viewport", "stage", "links", "board-hint", "add-term",
   "checking", "empty-inspector", "selection", "selection-title", "selection-source", "apply", "swap",
-  "reduce", "evaluate", "edit", "remove", "probe-error", "result", "result-type", "result-term",
+  "step", "reduce", "evaluate", "edit", "remove", "probe-error", "result", "result-type", "result-term",
   "application", "argument-type", "expected-type", "inference-view", "assignments", "evaluation",
-  "evaluation-title", "evaluation-output", "keep-reduction", "context", "session-path", "diagnostic-details",
+  "evaluation-title", "evaluation-output", "keep-reduction", "subterm-hint", "subterm-selection",
+  "subterm-source", "subterm-type", "subterm-parent", "keep-subterm", "context", "session-path", "diagnostic-details",
   "diagnostics", "term-dialog", "new-term", "term-source", "cancel-term",
 ].map(id => [id, document.getElementById(id)]));
 
@@ -27,6 +28,10 @@ let focusSignature;
 let ready = false;
 let revision;
 let issue;
+let reductionView;
+let reductionRanges = [];
+let reductionText = [];
+let subterm;
 
 function message(element, value) {
   element.textContent = value ?? "";
@@ -270,6 +275,75 @@ function renderApplication(view, animated) {
   }
 }
 
+function enclosingTerm(range) {
+  return reductionRanges.find(candidate => candidate !== range && candidate.start <= range.start && candidate.stop >= range.stop);
+}
+
+function showSubterm(range) {
+  subterm = range;
+  ui["subterm-selection"].hidden = !range;
+  if (!range) return;
+  ui["subterm-source"].textContent = reductionText.slice(range.start, range.stop).join("");
+  ui["subterm-type"].textContent = range.type;
+  ui["subterm-parent"].disabled = !enclosingTerm(range);
+  ui["keep-subterm"].disabled = !range.reusable || !ready;
+  for (const element of ui["evaluation-output"].querySelectorAll(".subterm")) {
+    const {start, stop} = element.dataset;
+    element.classList.toggle("selected", range.start <= Number(start) && range.stop >= Number(stop));
+  }
+}
+
+function renderReduction(view, output) {
+  ui["subterm-hint"].hidden = !view?.subterms?.length;
+  if (!view?.subterms?.length) {
+    reductionView = undefined;
+    reductionRanges = [];
+    reductionText = [];
+    showSubterm(undefined);
+    ui["evaluation-output"].textContent = output;
+    return;
+  }
+  if (reductionView === view) return;
+  reductionView = view;
+  reductionText = Array.from(view.text);
+  const distinct = new Map(view.subterms.map(range => [`${range.start}:${range.stop}`, range]));
+  reductionRanges = [...distinct.values()].sort((a, b) => (a.stop - a.start) - (b.stop - b.start));
+  const boundaries = Array.from(new Set([0, reductionText.length, ...reductionRanges.flatMap(({start, stop}) => [start, stop])]))
+    .sort((a, b) => a - b);
+  const segments = [];
+  for (let i = 1; i < boundaries.length; i++) {
+    const start = boundaries[i - 1];
+    const stop = boundaries[i];
+    const text = reductionText.slice(start, stop).join("");
+    const range = reductionRanges.find(range => range.start <= start && range.stop >= stop);
+    if (!range || !text.trim()) {
+      segments.push(document.createTextNode(text));
+      continue;
+    }
+    const element = document.createElement("span");
+    element.className = "subterm";
+    element.dataset.start = start;
+    element.dataset.stop = stop;
+    element.textContent = text;
+    element.title = range.type;
+    element.tabIndex = 0;
+    element.setAttribute("role", "button");
+    element.addEventListener("click", () => showSubterm(range));
+    element.addEventListener("keydown", event => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      showSubterm(range);
+    });
+    segments.push(element);
+  }
+  ui["evaluation-output"].replaceChildren(...segments);
+  showSubterm(undefined);
+}
+
+function ascribe(term, type) {
+  return `(\n${term}\n : ${type})`;
+}
+
 function renderInspector(animated = false) {
   const node = selected;
   const report = node?.stale ? undefined : node?.report;
@@ -285,6 +359,7 @@ function renderInspector(animated = false) {
   ui.apply.disabled = !ready || !node;
   ui.swap.hidden = inputs?.length !== 2 || !inputs.every(input => nodes.get(input.id) === input);
   ui.swap.disabled = !ready;
+  ui.step.disabled = !ready || !node;
   ui.reduce.disabled = !ready || !node;
   ui.evaluate.disabled = !ready || !node;
   ui.edit.disabled = !ready || !source;
@@ -305,9 +380,12 @@ function renderInspector(animated = false) {
     ? diagnosticText(node.diagnostics, "information") || (!error ? "Completed." : undefined)
     : undefined;
   ui.evaluation.hidden = normal == null && !evaluated;
-  ui["evaluation-title"].textContent = normal == null ? "Evaluation output" : "Normal form";
-  ui["evaluation-output"].textContent = normal ?? evaluated ?? "";
-  ui["keep-reduction"].hidden = normal == null;
+  const stepping = node?.mode === "step";
+  ui["evaluation-title"].textContent = normal == null ? "Evaluation output" : stepping
+    ? (report.reduction?.changed ? "One reduction step" : "No head reduction here") : "Normal form";
+  renderReduction(report?.reduction, normal ?? evaluated ?? "");
+  ui["keep-reduction"].textContent = stepping ? "Add this step" : "Add normal form";
+  ui["keep-reduction"].hidden = normal == null || (stepping && !report.reduction?.changed);
   ui["keep-reduction"].disabled = !ready;
   setHint();
   updateBoard();
@@ -325,7 +403,7 @@ async function check(probe, mode, receive) {
   const request = new AbortController();
   const requestRevision = revision;
   running = request;
-  ui.checking.textContent = {check: "Checking…", reduce: "Reducing…", evaluate: "Evaluating…"}[mode];
+  ui.checking.textContent = {check: "Checking…", step: "Reducing…", reduce: "Reducing…", evaluate: "Evaluating…"}[mode];
   try {
     const response = await fetch("/api/check", {
       method: "POST",
@@ -533,9 +611,12 @@ ui.swap.addEventListener("click", () => {
   const [fn, arg] = attempt?.inputs ?? selected.inputs;
   combine(arg, fn);
 });
+ui.step.addEventListener("click", () => inspectNode(selected, "step"));
 ui.reduce.addEventListener("click", () => inspectNode(selected, "reduce"));
 ui.evaluate.addEventListener("click", () => inspectNode(selected, "evaluate"));
-ui["keep-reduction"].addEventListener("click", () => addExperiment(selected.report.reduced, selected));
+ui["keep-reduction"].addEventListener("click", () => addExperiment(ascribe(selected.report.reduced, selected.report.type.text), selected));
+ui["subterm-parent"].addEventListener("click", () => showSubterm(enclosingTerm(subterm)));
+ui["keep-subterm"].addEventListener("click", () => addExperiment(ascribe(ui["subterm-source"].textContent, subterm.type), selected));
 ui.remove.addEventListener("click", () => { removeNode(selected); ui["add-term"].focus(); });
 document.addEventListener("keydown", event => {
   if (event.key === "Escape" && choosing && !ui["term-dialog"].open) {
