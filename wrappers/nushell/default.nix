@@ -1,4 +1,5 @@
 {
+  hostVars,
   inputs,
   lib,
   pkgs,
@@ -7,6 +8,9 @@
   ...
 }:
 let
+  enableKittyScrollbackCommandEdit = hostVars.terminal == "kitty" && hostVars.editor == "neovim";
+  kittyScrollbackKitten = "${pkgs.vimPlugins.kitty-scrollback-nvim}/python/kitty_scrollback_nvim.py";
+
   # The vendor autoload file from zoxide's package supplies Tab completions.
   # This generated init script supplies the z and zi commands and tracking hook.
   zoxideInit = pkgs.runCommand "zoxide-init.nu" { } ''
@@ -74,9 +78,13 @@ in
         # Reedline colors the indicator separately from the prompt body.
         if (config use-colors) { $"(ansi reset)> " } else { "> " }
       }
+      # Nushell 0.117 shares the Vi prompt indicators with Helix mode.
+      $env.PROMPT_INDICATOR_VI_INSERT = $env.PROMPT_INDICATOR
+      $env.PROMPT_INDICATOR_VI_NORMAL = $env.PROMPT_INDICATOR
       $env.PROMPT_COMMAND_RIGHT = ""
 
       $env.config.show_banner = false
+      $env.config.edit_mode = 'helix'
 
       # SQLite stores the directory alongside each command. The custom hinter
       # ranks this history and uses completion candidates when history runs out.
@@ -117,28 +125,74 @@ in
         rm --force $file
       }
 
+      ${lib.optionalString enableKittyScrollbackCommandEdit ''
+        if ($env.KITTY_WINDOW_ID? | is-not-empty) {
+          $env.config.keybindings ++= [{
+            name: kitty_scrollback_edit_command
+            modifier: control
+            keycode: char_g
+            mode: [emacs vi_insert vi_normal vi_visual helix_insert helix_normal helix_select]
+            event: {send: executehostcommand, cmd: 'kitty-scrollback-edit-command'}
+          }]
+        }
+
+        def kitty-scrollback-edit-command [] {
+          # Carry the draft as one literal argument, including newlines and
+          # shell syntax. Clear the prompt only after Kitty accepts the launch.
+          let draft = commandline | encode base64
+          (^${lib.getExe' pkgs.kitty "kitten"} @ kitten
+            --match $"id:($env.KITTY_WINDOW_ID)" ${kittyScrollbackKitten}
+            --env 'KITTY_SCROLLBACK_NVIM_MODE=command_line_editing'
+            --env $"KITTY_SCROLLBACK_NVIM_EDIT_DRAFT=($draft)")
+          commandline edit --replace ""
+        }
+      ''}
+
+      def resume-frozen-job [] {
+        try { job unfreeze } catch {|err|
+          if $err.details.code != 'nu::shell::job::none_to_unfreeze' {
+            error make $err.raw
+          }
+
+          # Nushell forgets the last frozen job ID when that job finishes.
+          # If there are older frozen jobs, resume the newest one still listed.
+          let id = job list | where type == 'frozen' | sort-by id --reverse | get -o 0.id
+          if $id != null { job unfreeze $id }
+        }
+      }
+
       # Carry over Ctrl+J for jjui and the Fish direction of Ctrl+N / Ctrl+P.
       # Reedline searches by prefix when the caret is at the end of the draft.
       $env.config.keybindings ++= [
         {
+          name: resume_frozen_job
+          modifier: control
+          keycode: char_z
+          mode: [emacs vi_insert vi_normal vi_visual helix_insert helix_normal helix_select]
+          event: {until: [
+            {send: menupageprevious}
+            {send: executehostcommand, cmd: 'resume-frozen-job'}
+          ]}
+        }
+        {
           name: jjui
           modifier: control
           keycode: char_j
-          mode: [emacs vi_insert vi_normal]
+          mode: [emacs vi_insert vi_normal helix_insert helix_normal]
           event: {send: executehostcommand, cmd: 'jjui'}
         }
         {
           name: history_back
           modifier: control
           keycode: char_n
-          mode: [emacs vi_insert]
+          mode: [emacs vi_insert helix_insert]
           event: {send: previoushistory}
         }
         {
           name: history_forward
           modifier: control
           keycode: char_p
-          mode: [emacs vi_insert]
+          mode: [emacs vi_insert helix_insert]
           event: {send: nexthistory}
         }
       ]

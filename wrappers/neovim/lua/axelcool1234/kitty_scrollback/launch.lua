@@ -7,6 +7,7 @@ local paste_padding_lines = 32
 local state = {
   bufid = nil,
   command_line_editing = vim.env.KITTY_SCROLLBACK_NVIM_MODE == "command_line_editing",
+  command_line_draft = vim.env.KITTY_SCROLLBACK_NVIM_EDIT_DRAFT,
   command_line_input = vim.env.KITTY_SCROLLBACK_NVIM_EDIT_INPUT,
   extent = "all",
   kitty_colors = nil,
@@ -518,7 +519,12 @@ local function on_scrollback_ready()
 
   if state.command_line_editing then
     vim.schedule(function()
-      if not state.command_line_input or state.command_line_input == "" then
+      local input_lines
+      if state.command_line_draft ~= nil then
+        input_lines = vim.split(vim.base64.decode(state.command_line_draft), "\n", { plain = true })
+      elseif state.command_line_input and state.command_line_input ~= "" then
+        input_lines = vim.fn.readfile(state.command_line_input)
+      else
         vim.notify(
           "Kitty scrollback: missing command-line edit input file",
           vim.log.levels.ERROR
@@ -526,7 +532,6 @@ local function on_scrollback_ready()
         return
       end
 
-      local input_lines = vim.fn.readfile(state.command_line_input)
       open_paste_window(#input_lines == 1 and input_lines[1] == "")
       vim.api.nvim_buf_set_lines(state.paste_bufid, 0, -1, false, input_lines)
       ensure_paste_padding(state.paste_bufid)
