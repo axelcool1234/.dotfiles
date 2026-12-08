@@ -66,10 +66,12 @@ inputs.wrapper-modules.lib.wrapPackage {
     systemDirectories = collectRuntimePersist "systemDirectories";
     systemFiles = collectRuntimePersist "systemFiles";
 
-    # zoxide stores its jump database here.
     homeDirectories = lib.unique (
       [
-        ".local/share/zoxide"
+        # Keep this mount across shell changes so running Fish sessions can
+        # finish using their history during activation.
+        ".local/share/fish"
+        ".local/share/zoxide" # zoxide's jump database
         ".elan" # Used for Lean toolchains
       ]
       ++ collectRuntimePersist "homeDirectories"

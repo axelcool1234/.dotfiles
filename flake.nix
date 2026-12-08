@@ -7,6 +7,11 @@
     # Main nixpkgs source used for packages and NixOS systems.
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
+    # Nushell 0.117 adds generate completions. This input upgrades just Nushell
+    # while the main nixpkgs pin continues to supply the rest of the system.
+    # Once this version is available on nixpkgs we can remove it.
+    nushell-nixpkgs.url = "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c";
+
     # Hardware-specific NixOS modules from the NixOS hardware project.
     nixos-hardware.url = "github:NixOS/nixos-hardware/master";
 

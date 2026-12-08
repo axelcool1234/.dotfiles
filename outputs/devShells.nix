@@ -4,7 +4,8 @@ myLib.forAllSystems inputs (
   {
     default = pkgs.mkShell {
       packages = [
-        pkgs.nil
+        pkgs.nixd
+        pkgs.nixfmt
         pkgs.lua-language-server
       ];
     };

@@ -17,7 +17,6 @@
   - Investigate: https://noctalia.dev/plugins/assistant-panel/
 - Configure mime types for files
 - Add .face back to get a profile picture for Noctalia
-- Figure out `direnv` + `lorri` and add the needed support for local development
 - Explore `nix-portable`, `nix-appimage`, and `railpack` for portability
 - Improve Kitty
   - Scratchpads
@@ -74,7 +73,7 @@ From the dotfiles checkout on an existing NixOS host, run:
 nh os switch .
 ```
 
-New programs launched through Niri use the activated generation. After Fish,
+New programs launched through Niri use the activated generation. After Nushell,
 Neovim, Helix, or other terminal-environment changes, open a fresh Kitty OS
 window with `Mod+T`. Existing processes keep using the generation they started
 with. Kernel, initrd, and driver changes may still need a reboot.

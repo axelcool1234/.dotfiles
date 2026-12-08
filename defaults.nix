@@ -140,9 +140,13 @@ in
       description = "Default music player package alias.";
     };
 
+    # This alias feeds both the NixOS login shell and Kitty's shell wrapper.
     shell = lib.mkOption {
-      type = lib.types.enum [ "fish" ];
-      default = "fish";
+      type = lib.types.enum [
+        "fish"
+        "nushell"
+      ];
+      default = "nushell";
       description = "Default interactive shell package alias.";
     };
 

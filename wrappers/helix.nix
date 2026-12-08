@@ -1,5 +1,4 @@
 {
-  config,
   hostVars,
   wlib,
   pkgs,
@@ -22,15 +21,40 @@ in
     # unreliable and it breaks entirely when Helix is spawned from Lazygit.
     # Keep wl-copy/wl-paste available in the wrapper so the Wayland backend can
     # be used consistently on the desktop host.
-    runtimePkgs = [ pkgs.wl-clipboard ];
+    runtimePkgs = [
+      pkgs.wl-clipboard
+      pkgs.nixd
+      pkgs.nixfmt
+    ];
 
     escapingFunction = wlib.escapeShellArgWithEnv;
 
-    # In Noctalia mode, keep Helix's config root on the real ~/.config so the
-    # live theme written to ~/.config/helix/themes/noctalia.toml stays visible,
-    # while still using the wrapper-generated config.toml via --config.
-    env.XDG_CONFIG_HOME = lib.mkIf useNoctaliaTheme (lib.mkForce ''${"$"}HOME/.config'');
-    flags."--config" = lib.mkIf useNoctaliaTheme config.constructFiles.config.path;
+    # Helix reads languages.toml from the generated config directory. Keep the
+    # live Noctalia theme visible through Helix's runtime search path.
+    envDefault.HELIX_RUNTIME = lib.mkIf useNoctaliaTheme ''${"$"}HOME/.config/helix'';
+
+    languages = {
+      language = [
+        {
+          name = "nix";
+          language-servers = [ "nixd" ];
+          roots = [
+            "flake.nix"
+            "flake.lock"
+            "shell.nix"
+          ];
+          formatter.command = "nixfmt";
+        }
+      ];
+      language-server.nixd = {
+        command = "nixd";
+        # nixd requests the named `nixd` section over workspace/configuration.
+        config.nixd = import ./nixd/settings.nix {
+          inherit (inputs) nixpkgs;
+          inherit (hostVars) hostName;
+        };
+      };
+    };
 
     settings = lib.mkMerge [
       (lib.mkIf useNoctaliaTheme {

@@ -116,6 +116,12 @@ in
   # `-u NONE`, as the headless motion harnesses do.
   envDefault.NVIM_HELIX_QUERY_RUNTIME = helixQueries;
 
+  # Use the same package and host option expressions as Helix.
+  env.DOTFILES_NIXD_SETTINGS = builtins.toJSON (import ../nixd/settings.nix {
+    inherit (inputs) nixpkgs;
+    inherit (hostVars) hostName;
+  });
+
   # Use this directory itself as the wrapped Neovim config directory.
   settings.config_directory = ./.;
   # The community template writes lua/matugen.lua under the ordinary Neovim
@@ -331,6 +337,8 @@ in
     pkgs.fd
     pkgs.gh
     pkgs.gh-dash
+    pkgs.nixd
+    pkgs.nixfmt
     pkgs.ripgrep
     pkgs.wl-clipboard
     selfPkgs.jjui
