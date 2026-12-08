@@ -192,6 +192,20 @@ in
           event: {send: executehostcommand, cmd: 'jjui'}
         }
         {
+          name: accept_suggestion
+          modifier: control
+          keycode: char_f
+          mode: [emacs vi_insert vi_normal vi_visual helix_insert helix_normal helix_select]
+          event: {until: [{send: menuaccept} {send: historyhintcomplete} {send: right}]}
+        }
+        {
+          name: accept_suggestion_word
+          modifier: alt
+          keycode: char_f
+          mode: [emacs vi_insert vi_normal vi_visual helix_insert helix_normal helix_select]
+          event: {until: [{send: historyhintwordcomplete} {edit: movewordright}]}
+        }
+        {
           name: next_suggestion
           modifier: control
           keycode: char_n
