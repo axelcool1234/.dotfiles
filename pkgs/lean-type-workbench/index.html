@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
+  <title>Lean Type Workbench</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <main>
+    <header class="masthead">
+      <div>
+        <p class="product">Lean Type Workbench</p>
+        <h1 id="title">Term workspace</h1>
+      </div>
+      <p id="connection" class="connection" role="status">Connecting to Lean…</p>
+    </header>
+    <p id="session-error" class="message" role="alert" hidden></p>
+
+    <div class="workspace">
+      <section id="board" class="board" aria-label="Term workspace">
+        <div class="toolbar">
+          <button type="button" class="primary" id="add-term" disabled>Add term</button>
+          <p id="board-hint" class="hint" aria-live="polite">Move terms around. Drop an argument onto a function to apply it.</p>
+        </div>
+        <div id="viewport" class="viewport">
+          <div id="stage" class="stage" aria-describedby="board-hint">
+            <div id="links" class="links" aria-hidden="true"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="inspector" aria-label="Term inspector">
+        <div class="inspector-heading">
+          <h2>Inspector</h2>
+          <span id="checking" class="hint" role="status"></span>
+        </div>
+        <p id="empty-inspector" class="hint">Select a term to inspect, apply, or evaluate it.</p>
+        <div id="selection" hidden>
+          <h3 id="selection-title"></h3>
+          <pre id="selection-source" class="selection-source"></pre>
+          <div class="controls">
+            <button type="button" id="apply">Apply…</button>
+            <button type="button" id="swap" hidden>Swap inputs</button>
+            <button type="button" id="reduce">Reduce</button>
+            <button type="button" id="evaluate">Evaluate</button>
+            <button type="button" id="edit">Copy &amp; edit</button>
+            <button type="button" id="remove" hidden>Remove</button>
+          </div>
+          <p id="probe-error" class="message" role="alert" hidden></p>
+          <div id="result" hidden>
+            <h3>Type</h3>
+            <div id="result-type" class="type"></div>
+            <code id="result-term" class="elaborated"></code>
+          </div>
+          <div id="application" class="steps" hidden>
+            <div class="step">
+              <h3>Argument type</h3>
+              <div id="argument-type" class="type"></div>
+            </div>
+            <div class="step">
+              <h3>Function expects</h3>
+              <div id="expected-type" class="type"></div>
+            </div>
+            <div id="inference-view" class="step" hidden>
+              <h3>Inferred arguments</h3>
+              <div id="assignments" class="bindings"></div>
+            </div>
+          </div>
+          <section id="evaluation" class="evaluation" hidden>
+            <h3 id="evaluation-title">Normal form</h3>
+            <pre id="evaluation-output" aria-live="polite"></pre>
+            <button type="button" id="keep-reduction" hidden>Add normal form</button>
+          </section>
+        </div>
+      </section>
+    </div>
+
+    <details id="context-details" class="context">
+      <summary>Lesson file and Lean context</summary>
+      <code id="session-path"></code>
+      <pre id="context"></pre>
+    </details>
+    <details id="diagnostic-details" class="context" hidden>
+      <summary>Lean diagnostics</summary>
+      <pre id="diagnostics"></pre>
+    </details>
+  </main>
+  <dialog id="term-dialog">
+    <form id="new-term">
+      <label for="term-source">Lean term</label>
+      <textarea id="term-source" spellcheck="false" rows="5" required autofocus placeholder="List.map Nat.succ [1, 2, 3]"></textarea>
+      <div class="controls">
+        <button type="submit" class="primary">Add to workspace</button>
+        <button type="button" id="cancel-term">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
