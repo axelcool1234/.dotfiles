@@ -394,33 +394,23 @@ def _package_root():
     return pathlib.Path(__file__).resolve().parent.parent
 
 
-def _tree_sitter_parser_dir():
-    return _package_root() / "share" / "tree-sitter"
-
-
 def _run_tree_sitter(file_path):
     if shutil.which("tree-sitter") is None:
         raise RuntimeError("`tree-sitter` is not available in PATH")
 
-    parser_dir = _tree_sitter_parser_dir()
-    config = build_tree_sitter_config(parser_dir)
-
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tmp:
-        json.dump(config, tmp)
-        config_path = tmp.name
-
-    try:
-        proc = subprocess.run(
-            ["tree-sitter", "highlight", "--config-path", config_path, str(file_path)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    finally:
-        try:
-            os.unlink(config_path)
-        except OSError:
-            pass
+    parser_dir = _package_root() / "share" / "tree-sitter"
+    proc = subprocess.run(
+        [
+            "tree-sitter", "highlight",
+            "--config-path", str(parser_dir / "config.json"),
+            "--scope", "source.lean",
+            str(file_path),
+        ],
+        env={**os.environ, "TREE_SITTER_LIBDIR": str(parser_dir / "lib")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
     if proc.returncode != 0:
         err = proc.stderr.strip() or "tree-sitter highlight failed"
@@ -490,7 +480,7 @@ def _wait_for_response(stdout, req_id, timeout_s):
             return None
         if msg is None:
             return None
-        if msg.get("id") == req_id:
+        if msg.get("id") == req_id and "method" not in msg:
             return msg
 
 
@@ -504,19 +494,15 @@ def _find_lake_root(start_dir):
         current = current.parent
 
 
-def _pick_server(file_path):
-    file_dir = pathlib.Path(file_path).resolve().parent
-    lake_root = _find_lake_root(file_dir)
+def _pick_server(project_dir):
+    lake_root = _find_lake_root(project_dir)
 
     if lake_root is not None and shutil.which("lake"):
         return (["lake", "env", "lean", "--server"], str(lake_root))
     if shutil.which("lean"):
-        return (["lean", "--server"], str(file_dir))
+        return (["lean", "--server"], str(project_dir))
 
-    raise RuntimeError(
-        "Neither `lake` nor `lean` is available in PATH. "
-        "Semantic mode requires Lean's language server."
-    )
+    raise RuntimeError("Lean LSP unavailable: `lean` is missing from PATH")
 
 
 def _utf16_col_to_py_idx(line_text, col_utf16):
@@ -610,22 +596,7 @@ def _semantic_style(token_type, token_mods):
     return _normalize_style((bold, underline, fg, bg))
 
 
-def _semantic_spans_for_file(file_path):
-    file_path = pathlib.Path(file_path).resolve()
-    if not file_path.exists():
-        raise FileNotFoundError(f"File not found: {file_path}")
-
-    text = file_path.read_text(encoding="utf-8")
-    cmd, cwd = _pick_server(file_path)
-
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
-
+def _request_semantic_spans(proc, cwd, uri, text):
     try:
         _jsonrpc_send(
             proc.stdin,
@@ -641,85 +612,137 @@ def _semantic_spans_for_file(file_path):
             },
         )
         init_resp = _wait_for_response(proc.stdout, 1, timeout_s=10)
-        init_result = init_resp.get("result") if init_resp else None
-        if not isinstance(init_result, dict):
-            raise RuntimeError("Lean LSP initialize failed")
+    except BrokenPipeError as err:
+        raise RuntimeError("Lean LSP unavailable: server closed before initialization") from err
+    init_result = init_resp.get("result") if init_resp else None
+    if not isinstance(init_result, dict):
+        raise RuntimeError("Lean LSP unavailable: server did not initialize")
 
-        server_caps = init_result.get("capabilities", {})
-        if not isinstance(server_caps, dict):
-            server_caps = {}
-        sem_provider = server_caps.get("semanticTokensProvider", {})
-        if not isinstance(sem_provider, dict):
-            sem_provider = {}
-        legend = sem_provider.get("legend", {})
-        if not isinstance(legend, dict):
-            legend = {}
-        token_types = legend.get("tokenTypes", [])
-        if not isinstance(token_types, list):
-            token_types = []
-        token_modifiers = legend.get("tokenModifiers", [])
-        if not isinstance(token_modifiers, list):
-            token_modifiers = []
+    server_caps = init_result.get("capabilities", {})
+    if not isinstance(server_caps, dict):
+        server_caps = {}
+    sem_provider = server_caps.get("semanticTokensProvider", {})
+    if not isinstance(sem_provider, dict):
+        sem_provider = {}
+    legend = sem_provider.get("legend", {})
+    if not isinstance(legend, dict):
+        legend = {}
+    token_types = legend.get("tokenTypes", [])
+    if not isinstance(token_types, list):
+        token_types = []
+    token_modifiers = legend.get("tokenModifiers", [])
+    if not isinstance(token_modifiers, list):
+        token_modifiers = []
 
-        _jsonrpc_send(
-            proc.stdin,
-            {
-                "jsonrpc": "2.0",
-                "method": "initialized",
-                "params": {},
+    _jsonrpc_send(
+        proc.stdin,
+        {
+            "jsonrpc": "2.0",
+            "method": "initialized",
+            "params": {},
+        },
+    )
+
+    _jsonrpc_send(
+        proc.stdin,
+        {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "lean",
+                    "version": 1,
+                    "text": text,
+                }
             },
-        )
+        },
+    )
 
-        uri = file_path.as_uri()
-        _jsonrpc_send(
-            proc.stdin,
-            {
-                "jsonrpc": "2.0",
-                "method": "textDocument/didOpen",
-                "params": {
-                    "textDocument": {
-                        "uri": uri,
-                        "languageId": "lean",
-                        "version": 1,
-                        "text": text,
-                    }
+    # Lean can return a partial result for semanticTokens/full. Its range
+    # handler waits for elaboration through the requested end position.
+    last_line = text.rsplit("\n", 1)[-1]
+    end_position = {
+        "line": text.count("\n"),
+        "character": len(last_line.encode("utf-16-le")) // 2,
+    }
+    _jsonrpc_send(
+        proc.stdin,
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/semanticTokens/range",
+            "params": {
+                "textDocument": {"uri": uri},
+                "range": {
+                    "start": {"line": 0, "character": 0},
+                    "end": end_position,
                 },
             },
-        )
+        },
+    )
 
-        _jsonrpc_send(
-            proc.stdin,
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "textDocument/semanticTokens/full",
-                "params": {"textDocument": {"uri": uri}},
-            },
-        )
+    tok_resp = _wait_for_response(proc.stdout, 2, timeout_s=30)
+    if not tok_resp or "result" not in tok_resp:
+        raise RuntimeError("Lean LSP semantic token request failed")
 
-        tok_resp = _wait_for_response(proc.stdout, 2, timeout_s=30)
-        if not tok_resp or "result" not in tok_resp:
-            raise RuntimeError("Lean LSP semantic token request failed")
+    tok_result = tok_resp.get("result")
+    if tok_result is None:
+        data = []
+    elif isinstance(tok_result, dict) and isinstance(tok_result.get("data"), list):
+        data = tok_result["data"]
+    else:
+        raise RuntimeError("Lean LSP semantic token response is malformed")
 
-        tok_result = tok_resp.get("result")
-        if tok_result is None:
-            data = []
-        elif isinstance(tok_result, dict):
-            data = tok_result.get("data")
-            if not isinstance(data, list):
-                data = []
-        else:
-            raise RuntimeError("Lean LSP semantic token response is malformed")
+    return _token_spans(text, data, token_types, token_modifiers)
 
-        spans = _token_spans(text, data, token_types, token_modifiers)
-        return text, spans
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
+
+def _semantic_spans_for_file(file_path, project_dir=None):
+    file_path = pathlib.Path(file_path).resolve()
+    if not file_path.exists():
+        raise FileNotFoundError(f"File not found: {file_path}")
+
+    text = file_path.read_text(encoding="utf-8")
+    cmd, cwd = _pick_server(project_dir or file_path.parent)
+
+    with tempfile.TemporaryFile() as errors:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=errors,
+            )
+        except OSError as err:
+            raise RuntimeError(f"Lean LSP unavailable: {err}") from err
+
+        try:
+            spans = _request_semantic_spans(proc, cwd, file_path.as_uri(), text)
+        except (BrokenPipeError, RuntimeError) as err:
+            message = str(err)
+            if isinstance(err, BrokenPipeError):
+                message = "Lean LSP closed its input before returning semantic tokens"
+            errors.seek(0)
+            detail = errors.read().decode("utf-8", errors="replace").strip()
+            if detail:
+                message = f"{message}\n{detail}"
+            raise RuntimeError(message) from err
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
             try:
-                proc.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+            proc.stdout.close()
+
+    return text, spans
 
 
 def _styles_from_semantic(text, spans):
@@ -735,10 +758,10 @@ def _styles_from_semantic(text, spans):
     return styles
 
 
-def highlight(file_path, mode):
+def highlight(file_path, mode, *, project_dir=None):
     if mode == "auto":
         try:
-            sem_text, spans = _semantic_spans_for_file(file_path)
+            sem_text, spans = _semantic_spans_for_file(file_path, project_dir)
             sem_styles = _styles_from_semantic(sem_text, spans)
             sem_styles = _bridge_unstyled_whitespace(sem_text, sem_styles)
             return _render_with_styles(sem_text, sem_styles)
@@ -747,12 +770,12 @@ def highlight(file_path, mode):
             mode = "treesitter"
 
     if mode == "semantic":
-        sem_text, spans = _semantic_spans_for_file(file_path)
+        sem_text, spans = _semantic_spans_for_file(file_path, project_dir)
         sem_styles = _styles_from_semantic(sem_text, spans)
         sem_styles = _bridge_unstyled_whitespace(sem_text, sem_styles)
         return _render_with_styles(sem_text, sem_styles)
 
-    if mode not in {"treesitter", "mixed"}:
+    if mode not in {"treesitter", "mixed", "all"}:
         raise RuntimeError(f"Unknown mode: {mode}")
 
     ts_text, ts_styles = _run_tree_sitter(file_path)
@@ -762,11 +785,12 @@ def highlight(file_path, mode):
         return _render_with_styles(ts_text, ts_styles)
 
     try:
-        sem_text, spans = _semantic_spans_for_file(file_path)
+        sem_text, spans = _semantic_spans_for_file(file_path, project_dir)
+        if sem_text != ts_text:
+            raise RuntimeError("Tree-sitter and Lean highlighted different source text")
     except Exception:
-        return _render_with_styles(ts_text, ts_styles)
-
-    if sem_text != ts_text:
+        if mode == "all":
+            raise
         return _render_with_styles(ts_text, ts_styles)
 
     sem_styles = _styles_from_semantic(sem_text, spans)
@@ -778,30 +802,61 @@ def highlight(file_path, mode):
     return _render_with_styles(ts_text, merged)
 
 
-def main():
-    default_mode = os.environ.get("LEAN_HIGHLIGHT_MODE", "mixed").strip().lower()
-    if default_mode not in {"mixed", "semantic", "treesitter", "auto"}:
-        default_mode = "mixed"
+def _copy_to_clipboard(text):
+    # wl-copy forks to serve the selection and keeps its stderr descriptor open.
+    with tempfile.TemporaryFile() as errors:
+        proc = subprocess.run(
+            ["wl-copy", "--type", "text/plain;charset=utf-8"],
+            input=text.encode("utf-8"),
+            stdout=subprocess.DEVNULL,
+            stderr=errors,
+        )
+        if proc.returncode != 0:
+            errors.seek(0)
+            sys.stderr.write(errors.read().decode("utf-8", errors="replace"))
+        return proc.returncode
 
-    parser = argparse.ArgumentParser(add_help=True)
+
+def main():
+    modes = {
+        "mixed": "combine Tree-sitter syntax highlighting with Lean semantic tokens when available",
+        "all": "combine Tree-sitter syntax highlighting with Lean semantic tokens, requiring both",
+        "semantic": "wait for Lean to elaborate the document and highlight its semantic tokens",
+        "treesitter": "highlight Lean syntax using Tree-sitter",
+        "auto": "try Lean semantic highlighting first and fall back to Tree-sitter on failure",
+    }
+    default_mode = os.environ.get("LEAN_HIGHLIGHT_MODE", "").strip().lower()
+    if default_mode not in modes:
+        default_mode = "all"
+
+    parser = argparse.ArgumentParser(
+        prog="lean-highlight", description="Highlight Lean source as ANSI-colored text.",
+    )
     parser.add_argument(
         "--print-tree-sitter-config",
         metavar="PARSER_DIR",
-        help="print config.json for tree-sitter and exit",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--mode",
-        choices=["mixed", "semantic", "treesitter", "auto"],
+        choices=modes,
         default=default_mode,
-        help="highlighting mode",
+        help="select a highlighting mode (default: %(default)s)",
     )
     mode_group = parser.add_mutually_exclusive_group()
-    mode_group.add_argument("--mixed", action="store_true", help="same as --mode mixed")
-    mode_group.add_argument("--semantic", action="store_true", help="same as --mode semantic")
-    mode_group.add_argument("--treesitter", action="store_true", help="same as --mode treesitter")
-    mode_group.add_argument("--auto", action="store_true", help="semantic first; fallback to treesitter")
+    for mode, help_text in modes.items():
+        mode_group.add_argument(
+            f"--{mode}", dest="mode_alias", action="store_const", const=mode, help=help_text,
+        )
     parser.add_argument("--pretty", action="store_true", help="apply pretty ligature pass")
-    parser.add_argument("file", nargs="?")
+    parser.add_argument("--copy", action="store_true", help="copy highlighted ANSI text to the Wayland clipboard")
+    input_group = parser.add_mutually_exclusive_group()
+    input_group.add_argument(
+        "input", nargs="?", metavar="INPUT",
+        help="Lean source, an existing file path, or - for standard input",
+    )
+    input_group.add_argument("--file", metavar="PATH", help="read from a Lean source file")
+    input_group.add_argument("--string", metavar="CODE", help="highlight inline Lean source")
     args = parser.parse_args()
 
     if args.print_tree_sitter_config is not None:
@@ -810,32 +865,42 @@ def main():
         sys.stdout.write("\n")
         return 0
 
-    if args.file is None:
-        parser.error("missing file path")
+    if args.input is None and args.file is None and args.string is None:
+        parser.error("provide Lean source, a file path, or - for standard input")
 
-    path = pathlib.Path(args.file).resolve()
-    if not path.exists():
-        print(f"File not found: {path}", file=sys.stderr)
-        return 1
+    file = args.file
+    source = args.string
+    if args.input == "-":
+        source = sys.stdin.read()
+    elif args.input is not None:
+        if pathlib.Path(args.input).is_file():
+            file = args.input
+        else:
+            source = args.input
 
-    mode = args.mode
-    if args.mixed:
-        mode = "mixed"
-    elif args.auto:
-        mode = "auto"
-    elif args.semantic:
-        mode = "semantic"
-    elif args.treesitter:
-        mode = "treesitter"
+    mode = args.mode_alias or args.mode
 
     try:
-        result = highlight(path, mode)
-    except RuntimeError as err:
+        if source is not None:
+            with tempfile.TemporaryDirectory(prefix="lean-highlight-") as directory:
+                path = pathlib.Path(directory) / "Snippet.lean"
+                path.write_text(source, encoding="utf-8")
+                result = highlight(path, mode, project_dir=pathlib.Path.cwd())
+        else:
+            path = pathlib.Path(file).resolve()
+            if not path.exists():
+                print(f"File not found: {path}", file=sys.stderr)
+                return 1
+            result = highlight(path, mode)
+
+        if args.pretty:
+            result = _replace_ligatures(result)
+
+        if args.copy:
+            return _copy_to_clipboard(result)
+    except (OSError, RuntimeError) as err:
         print(str(err), file=sys.stderr)
         return 2
-
-    if args.pretty:
-        result = _replace_ligatures(result)
 
     sys.stdout.write(result)
     return 0

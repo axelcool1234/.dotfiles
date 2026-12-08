@@ -31,6 +31,7 @@ let
     selfPkgs.pi      # Alternate LLM harness
     selfPkgs.helix   # Secondary editor
     selfPkgs.yazi    # Terminal file manager
+    selfPkgs.lean-highlighter # Highlight Lean snippets and files
 
     # Info
     selfPkgs.btop  # Machine health information
