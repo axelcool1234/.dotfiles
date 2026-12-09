@@ -8,7 +8,7 @@
   ...
 }:
 let
-  enableKittyScrollbackCommandEdit = hostVars.terminal == "kitty" && hostVars.editor == "neovim";
+  enableKittyScrollbackCommandEdit = hostVars.editor == "neovim";
   kittyScrollbackKitten = "${pkgs.vimPlugins.kitty-scrollback-nvim}/python/kitty_scrollback_nvim.py";
   nixIndex = inputs.nix-index-database.packages.${system}.nix-index-with-db;
 

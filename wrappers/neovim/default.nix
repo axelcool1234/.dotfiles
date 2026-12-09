@@ -9,7 +9,6 @@
 }:
 let
   useNoctaliaTheme = hostVars.desktopShell == "noctalia";
-  enableKittyScrollback = hostVars.terminal == "kitty";
   helixQueries = "${inputs.modded-helix}/runtime/queries";
   leanRepeatIssue = builtins.fromJSON (builtins.readFile inputs.lean-repeat-issue);
   leanRpcCancellationIssue = builtins.fromJSON (builtins.readFile inputs.lean-rpc-cancellation-issue);
@@ -230,7 +229,6 @@ in
       # Non-essential integrations.
       fun = with pkgs.vimPlugins; [
         presence-nvim
-      ] ++ lib.optionals enableKittyScrollback [
         {
           name = "kitty-scrollback.nvim";
           data = kitty-scrollback-nvim;

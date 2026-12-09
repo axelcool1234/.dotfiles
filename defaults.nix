@@ -151,8 +151,8 @@ in
     };
 
     terminal = lib.mkOption {
-      type = lib.types.enum [ "kitty" ];
-      default = "kitty";
+      type = lib.types.enum [ "kitty" "zellij-terminal" ];
+      default = "zellij-terminal";
       description = "Default terminal package alias.";
     };
 

@@ -10,6 +10,9 @@ let
   musicPackage = selfPkgs.${hostVars.music};
   musicHomeFiles = musicPackage.passthru.homeFiles or { };
   musicHostIntegration = musicPackage.passthru.hostIntegration or { };
+  terminalPackage = selfPkgs.${hostVars.terminal};
+  useZellijTerminal = hostVars.terminal == "zellij-terminal";
+  zellijDesktopId = "dev.zellij.Zellij.desktop";
 
   graphicalHomeFiles =
     selfPkgs.nixcord.passthru.homeFiles // selfPkgs.luciole.passthru.homeFiles // musicHomeFiles;
@@ -27,6 +30,12 @@ in
     # Prefer Luciole for applications that call ShowItems/ShowFolders on D-Bus.
     xdg.data.files."dbus-1/services/org.freedesktop.FileManager1.service".source =
       "${selfPkgs.luciole}/share/dbus-1/services/dev.noctalia.luciole.FileManager1.service";
+
+    # An entry installed by Zellij's setup screen otherwise shadows the
+    # packaged launcher and can still point at an older unwrapped binary.
+    xdg.data.files."applications/${zellijDesktopId}" = lib.mkIf useZellijTerminal {
+      source = "${terminalPackage}/share/applications/${zellijDesktopId}";
+    };
   };
 
   services.gvfs.enable = true;
@@ -34,6 +43,10 @@ in
   # Luciole supplies file pickers, so Niri no longer needs Nautilus on D-Bus.
   programs.niri.useNautilus = lib.mkIf (hostVars.compositor == "niri") false;
   xdg.mime.defaultApplications."inode/directory" = "dev.noctalia.luciole.desktop";
+  xdg.terminal-exec = lib.mkIf useZellijTerminal {
+    enable = true;
+    settings.default = [ zellijDesktopId ];
+  };
 
   services.flatpak = lib.mkIf (musicHostIntegration ? enableFlatpak) {
     enable = musicHostIntegration.enableFlatpak or false;
@@ -55,7 +68,25 @@ in
     }
   ];
 
-  systemd.user.services = musicHostIntegration.userServices or { };
+  systemd.user.services = (musicHostIntegration.userServices or { }) // lib.optionalAttrs useZellijTerminal {
+    zellij-terminal = {
+      description = "Zellij desktop tray and session manager";
+      wantedBy = [ "graphical-session.target" ];
+      partOf = [ "graphical-session.target" ];
+      after = [ "graphical-session-pre.target" ] ++ lib.optional (hostVars.compositor == "niri") "niri.service";
+      # The NixOS service path would replace the desktop PATH. Zellij passes
+      # its environment to new sessions, which need the user's profile tools.
+      path = lib.mkForce [ ];
+      unitConfig.ConditionUser = baseVars.username;
+      serviceConfig = {
+        ExecStart = "${lib.getExe terminalPackage} --background";
+        Type = "exec";
+        Restart = "on-failure";
+        # A tray restart should leave the detached Zellij session servers alive.
+        KillMode = "process";
+      };
+    };
+  };
 
   preferences.impermanence.persist.homeDirectories = lib.mkAfter [
     # Luciole shares editable bookmarks with GTK applications.
@@ -81,7 +112,7 @@ in
   ];
 
   environment.systemPackages = [
-    selfPkgs.${hostVars.terminal} # Default terminal
+    terminalPackage # Default terminal
     selfPkgs.${hostVars.browser} # Default browser
     musicPackage # Music
     selfPkgs.nixcord # Casual communication
@@ -90,5 +121,5 @@ in
     selfPkgs.zathura # PDFs
     pkgs.imv # Images
     pkgs.mpv # Videos
-  ];
+  ] ++ lib.optional useZellijTerminal selfPkgs.kitty;
 }
