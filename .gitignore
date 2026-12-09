@@ -1,0 +1,2 @@
+# nix-direnv keeps the local dev-shell cache and garbage-collection roots here.
+/.direnv/

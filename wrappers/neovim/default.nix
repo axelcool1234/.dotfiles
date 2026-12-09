@@ -342,6 +342,7 @@ in
     pkgs.ripgrep
     pkgs.wl-clipboard
     selfPkgs.jjui
+    selfPkgs.nushell # nu --lsp reads the same config and externs as the shell
     selfPkgs.zathura # VimTeX PDF viewer
   ];
 

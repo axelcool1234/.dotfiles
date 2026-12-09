@@ -23,7 +23,6 @@ in
       pkgs.direnv
       pkgs.fzf
       selfPkgs.jjui
-      pkgs.lorri
       pkgs.zoxide
     ];
 

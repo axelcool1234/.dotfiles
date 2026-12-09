@@ -13,20 +13,11 @@
     self.features.bluetooth               # Bluetooth
     self.features.power                   # Power management
 
-    ({ lib, ... }: {
-      services.lorri.enable = true;
-
-      # Lorri 1.7.1 binds its own socket when it starts. Start the daemon with the
-      # user session so the first direnv request reaches the listener it owns.
-      systemd.user.sockets.lorri.enable = false;
-      systemd.user.services.lorri = {
-        # The display-manager account has /var/empty as its home. Lorri needs
-        # a writable cache, so skip the greeter's user manager.
-        unitConfig.ConditionUser = "!greeter";
-        wantedBy = [ "default.target" ];
-        requires = lib.mkForce [ ];
-        after = lib.mkForce [ ];
-      };
+    ({ baseVars, pkgs, ... }: {
+      # Direnv sources this library for the user, so existing `use flake` and
+      # `use nix` projects get cached dev shells and garbage-collection roots.
+      hjem.users.${baseVars.username}.xdg.config.files."direnv/lib/nix-direnv.sh".source =
+        "${pkgs.nix-direnv}/share/nix-direnv/direnvrc";
     })
   ];
 }

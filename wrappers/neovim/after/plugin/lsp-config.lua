@@ -5,6 +5,7 @@ vim.lsp.config('*', {
 })
 
 vim.lsp.enable('nixd')
+vim.lsp.enable('nushell')
 vim.lsp.enable('clangd')
 vim.lsp.enable('lua_ls')
 vim.lsp.enable('ts_ls')

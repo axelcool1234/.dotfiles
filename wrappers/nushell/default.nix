@@ -34,7 +34,6 @@ in
       gh = pkgs.gh;
       git = pkgs.git;
       jj = pkgs.jujutsu;
-      lorri = pkgs.lorri;
       nh = pkgs.nh;
       niri = pkgs.niri;
       nix = pkgs.nix;
@@ -47,17 +46,10 @@ in
       zoxide = pkgs.zoxide;
     };
 
-    # Lorri's man page lists the top-level flags. Help supplies the subcommands.
-    completionSources.lorri = [
-      "help"
-      "man"
-    ];
-
     # These programs need to be on PATH when running the standalone wrapper too.
     runtimePkgs = [
       pkgs.direnv
       pkgs.fzf
-      pkgs.lorri
       pkgs.zoxide
       selfPkgs.jjui
     ];
@@ -65,8 +57,9 @@ in
     "config.nu".content = ''
       # Nix assembles this as config.nu. Nushell loads the generated externs
       # first, then runs this section, then loads the usual autoload files.
-      use ${./hinter.nu} [autosuggest cycle-autosuggestion]
+      use ${./hinter.nu} [autosuggest cycle-autosuggestion autosuggestion-menu record-history-paths]
       use ${./nix-completions.nu} complete-local-flake
+      use std/clip
       source ${zoxideInit}
 
       # Resolve the login name and short hostname once. The prompt closure runs
@@ -96,7 +89,27 @@ in
       # Nushell 0.117 shares the Vi prompt indicators with Helix mode.
       $env.PROMPT_INDICATOR_VI_INSERT = $env.PROMPT_INDICATOR
       $env.PROMPT_INDICATOR_VI_NORMAL = $env.PROMPT_INDICATOR
-      $env.PROMPT_COMMAND_RIGHT = ""
+
+      $env.PROMPT_COMMAND_RIGHT = {||
+        # $ans describes the user's last command, even when a pre-prompt hook
+        # has run since. Job counts come straight from the current Nu session.
+        let code = $ans.exit_code? | default 0
+        let duration = $ans.duration? | default 0sec
+        let jobs = job list | length
+        let color = config use-colors
+        [
+          (if $code != 0 {
+            if $color { $"(ansi red)exit ($code)(ansi reset)" } else { $"exit ($code)" }
+          })
+          (if $duration > 2sec {
+            let elapsed = $duration | format duration sec
+            if $color { $"(ansi magenta)($elapsed)(ansi reset)" } else { $elapsed }
+          })
+          (if $jobs > 0 {
+            if $color { $"(ansi cyan)jobs ($jobs)(ansi reset)" } else { $"jobs ($jobs)" }
+          })
+        ] | compact | str join '  '
+      }
 
       $env.config.show_banner = false
       $env.config.edit_mode = 'helix'
@@ -109,11 +122,38 @@ in
 
       $env.config.completions.persistent_menus = true
 
-      # Host commands also pass through pre_execution. Keep the selection for
-      # the cycle binding and clear it when a different command runs.
+      # Give Tab the built-in IDE menu's descriptions while preserving its
+      # default theme colors and keeping the same completion providers.
+      let tab_menu = $env.config.menus
+        | where name == 'ide_completion_menu'
+        | first
+        | update name 'completion_menu'
+        | update type.border false
+        | update type.correct_cursor_pos true
+      $env.config.menus = ($env.config.menus | where name != 'completion_menu' | append $tab_menu)
+
+      # F4 shows the same candidates as Ctrl+N/P. Reedline calls the source
+      # only for the open menu, so typing with the menu closed still uses the
+      # single-suggestion hinter above.
+      $env.config.menus ++= [{
+        name: autosuggestion_menu
+        # Nu treats ! followed by digits as a selection marker in the text
+        # handed to a menu. In diff mode the source gets the live draft, so a
+        # literal ! in the command cannot shift the insertion span.
+        input_mode: diff
+        marker: '| '
+        type: {layout: columnar columns: 1}
+        style: {text: green selected_text: {attr: r}}
+        source: {|buffer| autosuggestion-menu $buffer }
+      }]
+
+      # Host commands also pass through pre_execution. Cycling and copying
+      # leave the draft in place, so preserve its hint selection for both.
       $env.config.hooks.pre_execution ++= [{||
-        if not ((commandline) | str starts-with 'cycle-autosuggestion ') {
+        let line = commandline
+        if $line != 'copy-command-line' and not ($line | str starts-with 'cycle-autosuggestion ') {
           hide-env --ignore-errors DOTFILES_NU_HINT_CYCLE DOTFILES_NU_HISTORY_CYCLE
+          record-history-paths $line
         }
       }]
 
@@ -123,9 +163,11 @@ in
         if $env.DOTFILES_NU_AUTOSUGGESTING? == '1' or ($place.command | is-empty) { return null }
 
         # A generated extern can report its whole command name in the first
-        # slot, such as "nix build". Expand that slot for Nix's CLI completers.
+        # slot, such as "git switch" or "nix build". CLI completers need each
+        # word as its own argument. For a raw external call, the first slot
+        # already names the executable, which can itself contain spaces.
         let head = $place.command.0
-        let words = if $head =~ '^(nix|nom|nh) ' {
+        let words = if $place.kind? != 'external-arg' and ($head | str contains ' ') {
           ($head | split row ' ') | append ($place.command | skip 1)
         } else { $place.command }
         if $words.0 in [nix nom nh] {
@@ -144,9 +186,14 @@ in
         }
       }
 
-      # Check on each prompt so a background lorri build can update a shell
-      # that stays in the same directory. Nulls in the diff remove variables.
+      # Check on each prompt so changes to watched files reload even without
+      # a directory change. Nulls in the direnv diff remove variables.
       $env.config.hooks.pre_prompt ++= [{||
+        # Ctrl+C starts a fresh prompt without running pre_execution. The
+        # cycle binding keeps the draft, so only clear state at an empty line.
+        if ($env.DOTFILES_NU_HINT_CYCLE? != null or $env.DOTFILES_NU_HISTORY_CYCLE? != null) and (commandline | is-empty) {
+          hide-env --ignore-errors DOTFILES_NU_HINT_CYCLE DOTFILES_NU_HISTORY_CYCLE
+        }
         let changes = try { ^${lib.getExe pkgs.direnv} export json | from json } | default {}
         let removed = $changes | transpose name value | where value == null | get name
         hide-env --ignore-errors ...$removed
@@ -204,6 +251,22 @@ in
         }
       }
 
+      def copy-command-line [] {
+        let draft = commandline
+        if ($draft | str trim | is-empty) { return }
+
+        # Use Nu's default highlighting so shared snippets don't depend on
+        # the active terminal theme. The OSC 52 payload retains the colors.
+        $env.config.color_config = {}
+        let highlighted = $draft | nu-highlight | ansi opt --compat
+
+        # A longer fence lets pasted Markdown inside the draft stay literal.
+        let backtick_runs = $draft | parse --regex '(?<run>`+)' | get run | str length
+        let fence_width = ([2] | append $backtick_runs | math max) + 1
+        let fence = "" | fill --width $fence_width --character '`'
+        [$"($fence)ansi" $highlighted $fence] | str join (char newline) | clip copy52 --ansi
+      }
+
       # Ctrl+N / Ctrl+P move through menu items first, then through inline
       # hints for a draft or through history from an empty prompt.
       $env.config.keybindings ++= [
@@ -225,6 +288,31 @@ in
           event: {send: executehostcommand, cmd: 'jjui'}
         }
         {
+          name: copy_command_line
+          modifier: control_alt
+          keycode: char_c
+          mode: [emacs vi_insert vi_normal vi_visual helix_insert helix_normal helix_select]
+          event: {send: executehostcommand, cmd: 'copy-command-line'}
+        }
+        {
+          name: show_autosuggestions
+          modifier: none
+          keycode: f4
+          mode: [emacs vi_insert vi_normal vi_visual helix_insert]
+          # Ghost hints append to the draft. Start at its end so a match
+          # cannot splice a second copy of text already after the caret.
+          event: [{send: toend} {send: menu, name: autosuggestion_menu}]
+        }
+        {
+          name: show_autosuggestions_helix
+          modifier: none
+          keycode: f4
+          mode: [helix_normal helix_select]
+          # While completing, letters refine the draft instead of moving the
+          # caret inside the text that the menu is about to complete.
+          event: [{send: switchmode, mode: helix_insert} {send: toend} {send: menu, name: autosuggestion_menu}]
+        }
+        {
           name: accept_suggestion
           modifier: control
           keycode: char_f
@@ -236,7 +324,37 @@ in
           modifier: alt
           keycode: char_f
           mode: [emacs vi_insert vi_normal vi_visual helix_insert helix_normal helix_select]
-          event: {until: [{send: historyhintwordcomplete} {edit: movewordright}]}
+          event: {until: [{send: menuright} {send: historyhintwordcomplete} {edit: movewordright}]}
+        }
+        # Menus provide suggestions for the text up to the cursor. Keep the
+        # word-movement keys from moving into that text while a menu is open.
+        {
+          name: move_word_left
+          modifier: control
+          keycode: left
+          mode: [emacs vi_insert helix_insert helix_normal helix_select]
+          event: {until: [{send: menuleft} {edit: movewordleft}]}
+        }
+        {
+          name: move_word_right
+          modifier: control
+          keycode: right
+          mode: [emacs vi_insert helix_insert helix_normal helix_select]
+          event: {until: [{send: menuright} {send: historyhintwordcomplete} {edit: movewordright}]}
+        }
+        {
+          name: select_word_left
+          modifier: control_shift
+          keycode: left
+          mode: [emacs vi_insert helix_insert helix_normal helix_select]
+          event: {until: [{send: menuleft} {edit: movewordleft, select: true}]}
+        }
+        {
+          name: select_word_right
+          modifier: control_shift
+          keycode: right
+          mode: [emacs vi_insert helix_insert helix_normal helix_select]
+          event: {until: [{send: menuright} {edit: movewordright, select: true}]}
         }
         {
           name: next_suggestion
@@ -258,7 +376,6 @@ in
     passthru.persist.homeDirectories = [
       ".config/nushell" # SQLite history and its companion files
       ".local/share/direnv" # Per-project allow and deny decisions
-      ".cache/lorri" # Cached development environments and their GC roots
     ];
   };
 }
