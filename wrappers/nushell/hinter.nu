@@ -217,16 +217,17 @@ def completion-suffixes [line: string, matches: list, count: int, quote?: string
   $hints
 }
 
-# Extend a plain directory completion through at most three single-child
-# levels. Stop at files, branches, symlinks, or names that need Nu quoting.
+# Follow the unique directory chain. Stop at files, branches, symlinks,
+# or names that need Nu quoting so the result can extend the current draft.
 def descend-directory [value: string]: nothing -> string {
+  mut path = $value | str trim --right --char '/' | path expand --no-symlink
   mut result = $value
-  for _ in 1..3 {
-    let path = $result | str trim --right --char '/' | path expand --no-symlink
-    if ($path | path type) != 'dir' { break }
+  while ($path | path type) == 'dir' {
     let entries = try { ls --short-names $path | first 2 } catch { [] }
     if ($entries | length) != 1 or $entries.0.type != 'dir' or $entries.0.name !~ '^[\p{L}\p{N}_.-]+$' { break }
-    $result = $result + $entries.0.name + '/'
+    let name = $entries.0.name
+    $result = $result + $name + '/'
+    $path = $path | path join $name
   }
   $result
 }
