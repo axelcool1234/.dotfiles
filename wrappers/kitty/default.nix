@@ -2,6 +2,7 @@
   config,
   hostVars,
   lib,
+  myLib,
   pkgs,
   selfPkgs,
   ...
@@ -9,8 +10,13 @@
 let
   useNoctaliaTheme = hostVars.desktopShell == "noctalia";
   enableKittyScrollback = hostVars.hostName != null && hostVars.editor == "neovim";
+  editor = lib.getExe selfPkgs.${hostVars.editor};
   terminalFont = hostVars.fonts.terminal;
   symbolFont = hostVars.fonts.symbols;
+  fontPackages = map (path: lib.getAttrFromPath path pkgs) (
+    lib.unique (lib.filter (path: path != null) [ terminalFont.packageAttrPath symbolFont.packageAttrPath ])
+  );
+  bundleFonts = !hostVars.isNixosHost && pkgs.stdenv.hostPlatform.isLinux && fontPackages != [ ];
   styles = terminalFont.styles;
   features = terminalFont.features;
 
@@ -31,10 +37,20 @@ in
   config = {
     env.KITTY_CONFIG_DIRECTORY = dirOf config."kitty.conf".path;
 
+    # NixOS installs these families system-wide. Portable launches use a
+    # Fontconfig file that adds both the text face and the symbol map's font.
+    constructFiles.fontconfig = lib.mkIf bundleFonts {
+      relPath = "etc/fonts/kitty-fonts.conf";
+      content = myLib.fontconfigForPackages fontPackages;
+    };
+    envDefault.FONTCONFIG_FILE = lib.mkIf bundleFonts config.constructFiles.fontconfig.path;
+
     settings = {
       # The shell program to execute and the editor to use.
       shell = lib.getExe selfPkgs.environment;
-      editor = lib.getExe selfPkgs.${hostVars.editor};
+      inherit editor;
+      # The scrollback kitten looks up nvim through Kitty's executable search.
+      exe_search_path = lib.mkIf enableKittyScrollback (dirOf editor);
 
       # Centralize terminal typography so wrapped terminal apps inherit the
       # same monospace choice.
@@ -55,13 +71,18 @@ in
       tab_bar_style = "powerline";
       tab_powerline_style = "round";
 
-      # Allow other programs to control Kitty remotely.
-      allow_remote_control = "yes";
-
+      # The Neovim viewer and Nushell draft editor use a local Unix socket.
+      allow_remote_control = lib.mkIf enableKittyScrollback "socket-only";
       listen_on = lib.mkIf enableKittyScrollback ''unix:${"$"}{XDG_RUNTIME_DIR}/kitty-scrollback'';
+
+      # Keep the usual interactive scrollback and retain older output for
+      # the Neovim viewer in Kitty's separate 8 MB pager buffer.
+      scrollback_pager_history_size = 8;
 
       # Enable shell integration features for interactive shells.
       shell_integration = "enabled";
+      # Notify when a command took ten seconds or more while focus is elsewhere.
+      notify_on_cmd_finish = "unfocused 10";
 
       action_alias = lib.mkIf enableKittyScrollback "kitty_scrollback_nvim kitten ${pkgs.vimPlugins.kitty-scrollback-nvim}/python/kitty_scrollback_nvim.py";
 
@@ -79,7 +100,7 @@ in
         "ctrl+alt+g kitty_scrollback_nvim --config ksb_builtin_last_cmd_output"
       ]
       ++ lib.optionals (!enableKittyScrollback) [
-        "ctrl+g launch --title=scrollback --type=overlay --stdin-source=@screen_scrollback ${lib.getExe selfPkgs.${hostVars.editor}}"
+        "ctrl+g launch --title=scrollback --type=overlay --stdin-source=@screen_scrollback ${editor}"
       ];
     } // lib.optionalAttrs (terminalFont.size != null) {
       font_size = terminalFont.size;

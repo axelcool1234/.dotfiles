@@ -143,6 +143,12 @@ let
       input_path = "${inputs.noctalia-templates}/yazi/yazi.tmTheme";
       output_path = "$XDG_CONFIG_HOME/yazi/flavors/noctalia.yazi/tmtheme.xml";
     };
+    zellij = {
+      # Zellij loads external themes after its bundled ones. Supply its theme
+      # defaults in a separate file so config.kdl stays editable in the UI.
+      input_path = "${./zellij.kdl}";
+      output_path = "$XDG_CONFIG_HOME/zellij/themes/noctalia.kdl";
+    };
     zathura = {
       input_path = "${inputs.noctalia-templates}/zathura/zathurarc";
       output_path = "$XDG_CONFIG_HOME/zathura/noctaliarc";

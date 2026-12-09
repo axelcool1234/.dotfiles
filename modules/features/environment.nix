@@ -1,7 +1,9 @@
 {
   selfPkgs,
   baseVars,
+  hostVars,
   lib,
+  pkgs,
   ...
 }:
 let
@@ -17,6 +19,16 @@ in
   environment.systemPackages = [
     selfPkgs.environment
   ];
+
+  # Zellij's desktop launcher and CLI share a writable config.kdl. Sync the
+  # terminal font and colored scrollback there for both launch paths.
+  system.userActivationScripts.zellijConfig = lib.mkIf (hostVars.compositor != null) {
+    text = ''
+      if [ "$(${lib.getExe' pkgs.coreutils "id"} -un)" = ${lib.escapeShellArg baseVars.username} ]; then
+        ${selfPkgs.zellij.applyConfig}
+      fi
+    '';
+  };
 
   # Keep the passwd entry on the stable system-profile path and register it in
   # /etc/shells. In addition to normal login-shell checks, pkexec rejects a

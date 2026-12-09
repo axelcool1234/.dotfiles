@@ -112,7 +112,8 @@ in
       }
 
       $env.config.show_banner = false
-      $env.config.edit_mode = 'helix'
+      # Keep the shell prompt in a single editing mode.
+      $env.config.edit_mode = 'emacs'
       $env.config.hooks.command_not_found = (source ${nixIndex}/etc/profile.d/command-not-found.nu)
 
       # SQLite stores the directory alongside each command. The custom hinter
@@ -235,6 +236,52 @@ in
             --env 'KITTY_SCROLLBACK_NVIM_MODE=command_line_editing'
             --env $"KITTY_SCROLLBACK_NVIM_EDIT_DRAFT=($draft)")
           commandline edit --replace ""
+        }
+      ''}
+
+      ${lib.optionalString (hostVars.editor == "neovim") ''
+        if ($env.ZELLIJ_SESSION_NAME? != null and $env.ZELLIJ_PANE_ID? != null) {
+          $env.config.keybindings ++= [{
+            name: zellij_scrollback_edit_command
+            # Zellij's scrollback action sends this event to the prompt after
+            # checking that this wrapped Nushell owns the focused pane.
+            modifier: control_alt_shift
+            keycode: f12
+            mode: [emacs vi_insert vi_normal vi_visual helix_insert helix_normal helix_select]
+            event: {send: executehostcommand, cmd: 'zellij-scrollback-edit-command'}
+          }]
+        }
+
+        def zellij-scrollback-edit-command [] {
+          # Nushell owns the live draft. Save it separately from Zellij's
+          # terminal display, which may wrap it or include prompt decorations.
+          let draft = commandline
+          let cursor = commandline get-cursor
+          let offset = $draft | str substring --grapheme-clusters 0..<$cursor | str length --utf-8-bytes
+          let directory = mktemp --directory --tmpdir nu-zellij-edit.XXXXXX
+          let command_file = $directory | path join command.nu
+          let history_file = $directory | path join scrollback.dump
+          let zellij = '${lib.getExe inputs.nushell-nixpkgs.legacyPackages.${system}.zellij}'
+          let editor = $env.EDITOR? | default 'nvim'
+
+          let edited = try {
+            $draft | save --raw $command_file
+            ^$zellij --session $env.ZELLIJ_SESSION_NAME action dump-screen --full --ansi --pane-id $env.ZELLIJ_PANE_ID --path $history_file
+            with-env {
+              DOTFILES_ZELLIJ_COMMAND_SCROLLBACK: $history_file
+              DOTFILES_ZELLIJ_COMMAND_OFFSET: ($offset | into string)
+            } {
+              ^$editor $command_file
+            }
+            open --raw $command_file
+          } catch {|error|
+            rm --recursive --force $directory
+            error make $error.raw
+          }
+          rm --recursive --force $directory
+
+          # Return a saved edit to the prompt. Enter still belongs to the user.
+          if $edited != $draft { commandline edit --replace $edited }
         }
       ''}
 

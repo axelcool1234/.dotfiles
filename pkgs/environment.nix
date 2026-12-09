@@ -32,6 +32,7 @@ let
     selfPkgs.pi      # Alternate LLM harness
     selfPkgs.helix   # Secondary editor
     selfPkgs.yazi    # Terminal file manager
+    selfPkgs.zellij  # Alternative terminal and multiplexer
     selfPkgs.lean-highlighter # Highlight Lean snippets and files
 
     # Info

@@ -1,0 +1,46 @@
+// Zellij picks one of these two names according to its window's color mode.
+// Both use Noctalia's active palette so Noctalia controls dark and light mode.
+themes {
+<* for variant in 0..2 *>
+<* if {{ loop.first }} *>
+    default {
+<* else *>
+    default-light {
+<* endif *>
+        fg "{{colors.terminal_foreground.default.hex}}"
+        bg "{{colors.terminal_background.default.hex}}"
+        // Zellij uses these two UI slots for the window's default text and
+        // background. The ANSI black and white slots are set separately below.
+        black "{{colors.terminal_background.default.hex}}"
+        red "{{colors.terminal_normal_red.default.hex}}"
+        green "{{colors.terminal_normal_green.default.hex}}"
+        yellow "{{colors.terminal_normal_yellow.default.hex}}"
+        blue "{{colors.terminal_normal_blue.default.hex}}"
+        magenta "{{colors.terminal_normal_magenta.default.hex}}"
+        cyan "{{colors.terminal_normal_cyan.default.hex}}"
+        white "{{colors.terminal_foreground.default.hex}}"
+        orange "{{colors.terminal_bright_yellow.default.hex}}"
+
+        // The UI palette above styles Zellij itself. This table styles the
+        // ANSI colors used by Nushell and other programs in the native window.
+        terminal_colors {
+            black "{{colors.terminal_normal_black.default.hex}}"
+            red "{{colors.terminal_normal_red.default.hex}}"
+            green "{{colors.terminal_normal_green.default.hex}}"
+            yellow "{{colors.terminal_normal_yellow.default.hex}}"
+            blue "{{colors.terminal_normal_blue.default.hex}}"
+            magenta "{{colors.terminal_normal_magenta.default.hex}}"
+            cyan "{{colors.terminal_normal_cyan.default.hex}}"
+            white "{{colors.terminal_normal_white.default.hex}}"
+            bright_black "{{colors.terminal_bright_black.default.hex}}"
+            bright_red "{{colors.terminal_bright_red.default.hex}}"
+            bright_green "{{colors.terminal_bright_green.default.hex}}"
+            bright_yellow "{{colors.terminal_bright_yellow.default.hex}}"
+            bright_blue "{{colors.terminal_bright_blue.default.hex}}"
+            bright_magenta "{{colors.terminal_bright_magenta.default.hex}}"
+            bright_cyan "{{colors.terminal_bright_cyan.default.hex}}"
+            bright_white "{{colors.terminal_bright_white.default.hex}}"
+        }
+    }
+<* endfor *>
+}

@@ -77,6 +77,17 @@ let
       lib.unique
     ];
 
+  # Make packaged fonts visible to a wrapper alongside the system's fonts.
+  fontconfigForPackages = packages: ''
+    <?xml version="1.0"?>
+    <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+    <fontconfig>
+      <include ignore_missing="yes">/etc/fonts/fonts.conf</include>
+      ${lib.concatMapStringsSep "\n  " (pkg: "<dir>${lib.escapeXML (toString pkg)}</dir>") packages}
+      <cachedir prefix="xdg">fontconfig</cachedir>
+    </fontconfig>
+  '';
+
   # Build a package set for a specific evaluation context.
   #
   # Generic flake packages pass portable `hostVars`, while host evaluations
@@ -254,6 +265,7 @@ let
     inherit
       importTree
       collectPersistFromPackages
+      fontconfigForPackages
       forAllSystems
       ;
 

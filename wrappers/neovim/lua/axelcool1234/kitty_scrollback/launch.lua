@@ -553,6 +553,9 @@ local function launch_scrollback()
   disable_term_close_autocmd()
 
   apply_terminal_palette(state.bufid)
+  -- Kitty can include archived pager history beyond its interactive buffer.
+  -- Raise the cap for this viewer so long captures keep their earlier output.
+  vim.bo[state.bufid].scrollback = 100000
 
   state.orig_columns = defer_resize_term(300)
   vim.o.shell = "sh"
