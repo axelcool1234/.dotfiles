@@ -1,119 +1,101 @@
-local M = {}
 local position = require("axelcool1234.helix.position")
 local range_module = require("axelcool1234.helix.range")
+local selection_module = require("axelcool1234.helix.selection")
 
-function M.new(opts)
-  local insert_preview = {}
+local M = {}
 
-  local function span_from_cells(anchor, cursor, range_opts)
-    return range_module.from_span_cells(vim.api.nvim_get_current_buf(), anchor, cursor, range_opts)
-  end
-
-  local function cursor_cell(point)
-    return range_module.cursor_cell(vim.api.nvim_get_current_buf(), point)
-  end
-
-  local function display_col(point)
-    return position.display_col(vim.api.nvim_get_current_buf(), point)
-  end
-
-  local function anchored_entries(points, anchors)
-    local entries = {}
-    for index, point in ipairs(points) do
-      if point then
-        local anchor = anchors and anchors[index] or nil
-        if anchor then
-          entries[#entries + 1] = span_from_cells(anchor, point)
-        else
-          entries[#entries + 1] = cursor_cell(point)
-        end
-      end
-    end
-
-    return entries
-  end
-
-  local function bounded_entries(points, start_anchors, end_anchors)
-    local entries = {}
-
-    for index, point in ipairs(points) do
-      local start_anchor = start_anchors[index]
-      local end_anchor = end_anchors[index]
-      if start_anchor and end_anchor then
-        -- `i` inserts at the normalized start of the selection, so that edge
-        -- becomes the active cursor when the insert session rebuilds it.
-        entries[#entries + 1] = span_from_cells(end_anchor, start_anchor)
-      elseif start_anchor then
-        entries[#entries + 1] = cursor_cell(start_anchor)
-      elseif end_anchor then
-        entries[#entries + 1] = cursor_cell(end_anchor)
+local function anchored_entries(buffer, points, anchors)
+  local entries = {}
+  for index, point in ipairs(points) do
+    if point then
+      local anchor = anchors and anchors[index] or nil
+      if anchor then
+        entries[#entries + 1] = range_module.from_span_cells(buffer, anchor, point)
       else
-        entries[#entries + 1] = cursor_cell(point)
+        entries[#entries + 1] = range_module.cursor_cell(buffer, point)
       end
     end
-
-    return entries
   end
 
-  function insert_preview.build_live(points, anchors, end_anchors, selection_config)
-    selection_config = selection_config or {}
-    if selection_config.preview_ranges == "between_anchors" then
-      return bounded_entries(points, anchors or {}, end_anchors or {})
+  return entries
+end
+
+local function bounded_entries(buffer, points, start_anchors, end_anchors)
+  local entries = {}
+
+  for index, point in ipairs(points) do
+    local start_anchor = start_anchors[index]
+    local end_anchor = end_anchors[index]
+    if start_anchor and end_anchor then
+      -- `i` inserts at the normalized start of the selection, so that edge
+      -- becomes the active cursor when the insert session rebuilds it.
+      entries[#entries + 1] = range_module.from_span_cells(buffer, end_anchor, start_anchor)
+    elseif start_anchor then
+      entries[#entries + 1] = range_module.cursor_cell(buffer, start_anchor)
+    elseif end_anchor then
+      entries[#entries + 1] = range_module.cursor_cell(buffer, end_anchor)
+    else
+      entries[#entries + 1] = range_module.cursor_cell(buffer, point)
     end
-
-    return anchored_entries(points, anchors)
   end
 
-  function insert_preview.build_snapshot(entries, selection_config)
-    selection_config = selection_config or {}
+  return entries
+end
 
-    local preview_ranges = {}
-    local count = math.max(#entries, #(selection_config.selection_anchors or {}), #(selection_config.selection_ends or {}))
+function M.build_live(buffer, points, anchors, end_anchors, selection_config)
+  selection_config = selection_config or {}
+  if selection_config.preview_ranges == "between_anchors" then
+    return bounded_entries(buffer, points, anchors or {}, end_anchors or {})
+  end
 
-    local function append(entry, cursor)
-      if not vim.deep_equal(cursor, entry:cursor()) then
-        entry.visual_cursor = vim.deepcopy(cursor)
+  return anchored_entries(buffer, points, anchors)
+end
+
+function M.plan(source, edge)
+  local buffer = source.buffer
+  local entries, snapshots, anchors, ends = {}, {}, {}, {}
+  local has_selection = false
+  for index, entry in ipairs(source.ranges) do
+    local selected = not entry:is_cursor()
+    local point, opposite
+    if edge == "start" then
+      point = entry:start_cell()
+      if selected then
+        has_selection = true
+        opposite = entry:end_cell()
+        anchors[index] = { pos = point, affinity = "after" }
+        ends[index] = { pos = opposite, affinity = "after" }
       end
-      entry.goal_display_col = display_col(cursor)
-      preview_ranges[#preview_ranges + 1] = entry
+    else
+      point = position.next_pos(buffer, entry:end_cell())
+      opposite = selected and entry:start_cell() or entry:cursor()
+      anchors[index] = { pos = opposite, affinity = "before" }
     end
 
-    for index = 1, count do
-      local entry = entries[index]
-      local point = entry and entry:cursor() or nil
-      local anchor_spec = selection_config.selection_anchors and selection_config.selection_anchors[index] or nil
-      local end_spec = selection_config.selection_ends and selection_config.selection_ends[index] or nil
-      local anchor = anchor_spec and anchor_spec.pos or nil
-      local ending = end_spec and end_spec.pos or nil
-
-      if selection_config.preview_ranges == "between_anchors" then
-        if anchor and ending then
-          local cursor = point or ending
-          local opposite = ending
-          if cursor[1] == ending[1] and cursor[2] == ending[2] then
-            opposite = anchor
-          end
-          append(span_from_cells(opposite, cursor), cursor)
-        elseif anchor then
-          append(cursor_cell(anchor), point or anchor)
-        elseif ending then
-          append(cursor_cell(ending), point or ending)
-        elseif point then
-          append(cursor_cell(point), point)
-        end
-      elseif point then
-        if anchor then
-          append(span_from_cells(anchor, point), point)
-        else
-          append(cursor_cell(point), point)
-        end
-      end
+    local collapsed = range_module.cursor_cell(buffer, point)
+    local cursor = collapsed:cursor()
+    local snapshot = opposite and range_module.from_span_cells(buffer, opposite, cursor)
+      or range_module.cursor_cell(buffer, cursor)
+    if not position.cells_equal(cursor, snapshot:cursor()) then
+      snapshot.visual_cursor = cursor
     end
-
-    return preview_ranges
+    snapshot.goal_display_col = position.display_col(buffer, cursor)
+    entries[index], snapshots[index] = collapsed, snapshot
   end
 
-  return insert_preview
+  local config
+  if edge == "start" then
+    config = has_selection and {
+      selection_anchors = anchors,
+      selection_ends = ends,
+      preview_ranges = "between_anchors",
+    } or {}
+  else
+    config = { selection_anchors = anchors, exit_cursor_left = true }
+  end
+  return selection_module.new(buffer, entries, source.primary_index),
+    selection_module.new(buffer, snapshots, source.primary_index),
+    config
 end
 
 return M

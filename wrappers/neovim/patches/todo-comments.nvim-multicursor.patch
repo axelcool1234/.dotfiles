@@ -1,0 +1,47 @@
+--- a/lua/todo-comments/highlight.lua
++++ b/lua/todo-comments/highlight.lua
+@@ -29,7 +29,7 @@
+ -- @TODO foobar
+ -- @hack foobar
+
+----@type table<number, {valid: table<number, boolean>}>
++---@type table<number, {valid: table<number, boolean>, cascade_dirty?: boolean}>
+ M.state = {}
+ ---@type uv.uv_timer_t?
+ M.timer = assert(vim.uv.new_timer())
+@@ -108,7 +108,15 @@
+ ---@param buf number
+ function M.invalidate(buf, first, last)
+   local state = M.get_state(buf)
+-  if first == 0 and last == -1 then
++  if state.cascade_dirty then
++    return
++  end
++  if vim.v.cascading then
++    -- A replay can edit the same line many times. Recheck visible lines once
++    -- on the existing highlight timer, which runs after the cascade.
++    state.valid = {}
++    state.cascade_dirty = true
++  elseif first == 0 and last == -1 then
+     state.valid = {}
+   else
+     first = math.max(first - Config.options.highlight.multiline_context, 0)
+@@ -128,6 +136,7 @@
+
+ function M._update()
+   for buf, state in pairs(M.state) do
++    state.cascade_dirty = nil
+     if vim.api.nvim_buf_is_valid(buf) then
+       local todo = {} ---@type table<number, boolean>
+       local wins = vim.fn.win_findbuf(buf)
+@@ -349,6 +358,10 @@
+       on_lines = function(_event, _buf, _tick, first, _last, last_new)
+         if not M.enabled then
+           return true
++        end
++        local state = M.state[buf]
++        if state and state.cascade_dirty and vim.v.cascading then
++          return
+         end
+         -- detach from this buffer in case we no longer want it
+         if not M.is_valid_buf(buf) then

@@ -1,0 +1,96 @@
+--- a/lua/cmp_buffer/buffer.lua
++++ b/lua/cmp_buffer/buffer.lua
+@@ -11,6 +11,8 @@
+ ---@field public opts cmp_buffer.Options
+ ---@field public regex any
+ ---@field public timer cmp_buffer.Timer
++---@field public cascade_first? number First dirty line (zero-based)
++---@field public cascade_last? number Last dirty line (exclusive)
+ ---@field public lines_count number
+ ---@field public timer_current_line number
+ ---@field public lines_words table<number, false|string[]>
+@@ -168,6 +170,31 @@
+
+     self:index_range(batch_start, batch_end, true)
+   end)
++end
++
++-- The buffer listener fires once for every internal edit of a native cascade.
++-- Keep line numbers current, but parse the final text once per dirty line.
++function buffer.flush_cascade(self)
++  local first = self.cascade_first
++  local last = self.cascade_last
++  self.cascade_first, self.cascade_last = nil, nil
++  if not first or self.closed then
++    return
++  end
++
++  last = math.min(last, self.lines_count)
++  local start
++  for line = first + 1, last do
++    if self.lines_words[line] == false then
++      start = start or line - 1
++    elseif start then
++      self:index_range(start, line - 1)
++      start = nil
++    end
++  end
++  if start then
++    self:index_range(start, last)
++  end
+ end
+
+ --- watch
+@@ -268,8 +295,26 @@
+
+       self.words_distances_dirty = true
+
+-      -- replace lines
+-      self:index_range(first_line, new_last_line)
++      if self.cascade_first and delta ~= 0 then
++        -- The same line table that shifts indexed rows also shifts dirty rows.
++        self.cascade_first = math.min(self.cascade_first, first_line)
++        self.cascade_last = math.max(self.cascade_last + math.max(delta, 0), new_last_line)
++      end
++
++      if vim.v.cascading then
++        if not self.cascade_first then
++          vim.schedule(function()
++            self:flush_cascade()
++          end)
++        end
++        self.cascade_first = math.min(self.cascade_first or first_line, first_line)
++        self.cascade_last = math.max(self.cascade_last or new_last_line, new_last_line)
++        for line = first_line + 1, new_last_line do
++          self.lines_words[line] = false
++        end
++      else
++        self:index_range(first_line, new_last_line)
++      end
+     end,
+
+     on_reload = function(_, _)
+@@ -278,6 +323,7 @@
+       end
+
+       clear_table(self.lines_words)
++      self.cascade_first, self.cascade_last = nil, nil
+
+       self:stop_indexing_timer()
+       self:start_indexing_timer()
+@@ -333,6 +379,7 @@
+ end
+
+ function buffer.get_words(self)
++  self:flush_cascade()
+   -- NOTE: unique_words are rebuilt on-demand because it is common for the
+   -- watcher callback to be fired VERY frequently, and a rebuild needs to go
+   -- over ALL lines, not just the changed ones.
+@@ -362,6 +409,7 @@
+ ---@param cursor_row number
+ ---@return table<string, number>
+ function buffer.get_words_distances(self, cursor_row)
++  self:flush_cascade()
+   if self.words_distances_dirty or cursor_row ~= self.words_distances_last_cursor_row then
+     local distances = self.words_distances
+     clear_table(distances)

@@ -213,17 +213,7 @@ end
 
 local function scandir_entries(directory)
   local entries = {}
-  local handle = vim.uv.fs_scandir(directory)
-  if not handle then
-    return entries
-  end
-
-  while true do
-    local name, kind = vim.uv.fs_scandir_next(handle)
-    if not name then
-      break
-    end
-
+  for name, kind in vim.fs.dir(directory, { plain = true }) do
     entries[#entries + 1] = {
       name = name,
       kind = kind,

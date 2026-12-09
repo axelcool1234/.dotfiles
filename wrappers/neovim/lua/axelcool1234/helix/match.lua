@@ -2,7 +2,20 @@ local M = {}
 local range_module = require("axelcool1234.helix.range")
 local transaction_module = require("axelcool1234.helix.transaction")
 local surround = require("axelcool1234.helix.surround")
-local word = require("axelcool1234.helix.word")
+local word_object = require("axelcool1234.helix.word_object")
+local indentation = require("axelcool1234.helix.indentation")
+local paragraph = require("axelcool1234.helix.paragraph")
+local changes = require("axelcool1234.helix.changes")
+local treesitter_textobjects = require("axelcool1234.helix.treesitter_textobjects")
+local capture_objects = {
+  t = "class",
+  f = "function",
+  a = "parameter",
+  c = "comment",
+  T = "test",
+  e = "entry",
+  x = "xml-element",
+}
 
 function M.new(opts)
   local state = opts.state
@@ -10,9 +23,9 @@ function M.new(opts)
   local position = opts.position
   local history = opts.history
   local getcharstr = opts.getcharstr
+  local repeat_motion = opts.repeat_motion
 
   local match = {}
-  local textobject_query_cache = {}
   local object_selection_history = {}
   local find_surround_region_at_point
   local find_surround_region_for_selection
@@ -21,40 +34,6 @@ function M.new(opts)
   local entry_spans_plain_explicit_pair
   local find_treesitter_seed_node
   local pair_region_from_ts_node
-
-  local function read_query_with_inherits(path, seen)
-    seen = seen or {}
-    if seen[path] then
-      return ""
-    end
-    seen[path] = true
-
-    local lines = vim.fn.readfile(path)
-    if #lines == 0 then
-      return ""
-    end
-
-    local contents = {}
-    local query_root = vim.fs.dirname(vim.fs.dirname(path))
-    for _, line in ipairs(lines) do
-      local inherits = line:match("^%s*;%s*inherits:%s*(.+)%s*$")
-      if inherits then
-        for lang in inherits:gmatch("[^,%s]+") do
-          local inherited_path = vim.fs.joinpath(query_root, lang, "textobjects.scm")
-          if vim.fn.filereadable(inherited_path) == 1 then
-            local inherited = read_query_with_inherits(inherited_path, seen)
-            if inherited ~= "" then
-              contents[#contents + 1] = inherited
-            end
-          end
-        end
-      else
-        contents[#contents + 1] = line
-      end
-    end
-
-    return table.concat(contents, "\n")
-  end
 
   local function current_buffer()
     return vim.api.nvim_get_current_buf()
@@ -79,10 +58,6 @@ function M.new(opts)
     end
 
     return position.grapheme_at(line, pos[2])
-  end
-
-  local function line_cursor_max_column(row)
-    return position.cursor_max_column(current_buffer(), row)
   end
 
   local function current_selection()
@@ -155,82 +130,12 @@ function M.new(opts)
     return not pos_before(entry:start_cell(), start_pos) and not pos_after(entry:end_cell(), end_pos) and (pos_before(start_pos, entry:start_cell()) or pos_after(end_pos, entry:end_cell()))
   end
 
-  local function region_span(region)
-    local start_pos, end_pos = region_entry_positions(region)
-    local line_span = end_pos[1] - start_pos[1]
-    if line_span == 0 then
-      return end_pos[2] - start_pos[2]
-    end
-
-    return line_span * 1000000 + end_pos[2] - start_pos[2]
-  end
-
   local function region_key(region)
     return string.format("%d:%d:%d:%d", region.start_pos[1], region.start_pos[2], region.end_pos[1], region.end_pos[2])
   end
 
-  local function entry_cursor_range(source_entry)
-    local cursor_pos = source_entry:cursor()
-    local line = line_text(cursor_pos[1])
-    local start_col = position.byte_col0_from_grapheme_col(line, cursor_pos[2])
-    local end_col = position.byte_col0_from_grapheme_col(line, cursor_pos[2] + 1)
-    return { cursor_pos[1] - 1, start_col, cursor_pos[1] - 1, end_col }
-  end
-
-  local function language_tree_for_range(range)
-    local parser = vim.treesitter.get_parser(current_buffer(), nil, { error = false })
-    if not parser then
-      return nil
-    end
-
-    parser:parse(range)
-
-    local ok, language_tree = pcall(parser.language_for_range, parser, range)
-    if not ok or not language_tree then
-      return nil
-    end
-
-    return {
-      parser = parser,
-      language_tree = language_tree,
-    }
-  end
-
-  local function language_context_for_entry(source_entry)
-    local tree_context = language_tree_for_range(entry_cursor_range(source_entry))
-    if not tree_context then
-      return nil
-    end
-
-    local parser = tree_context.parser
-    local language_tree = tree_context.language_tree
-
-    local lang = language_tree:lang()
-    if not lang or lang == "" then
-      return nil
-    end
-
-    local tree = nil
-    parser:for_each_tree(function(candidate_tree, candidate_language_tree)
-      if tree == nil and candidate_language_tree == language_tree then
-        tree = candidate_tree
-      end
-    end)
-    if not tree then
-      return nil
-    end
-
-    return {
-      lang = lang,
-      parser = parser,
-      language_tree = language_tree,
-      tree = tree,
-    }
-  end
-
-  local function char_pos_from_byte_col0(row1, byte_col0)
-    local line = line_text(row1)
-    return { row1, position.grapheme_col_from_byte_col0(line, byte_col0) }
+  local function entry_cursor_range(entry)
+    return treesitter_textobjects.cursor_range(current_buffer(), entry)
   end
 
   local function entry_range_for_treesitter(source_entry)
@@ -257,20 +162,11 @@ function M.new(opts)
     local range = { start_row, start_col, end_row, end_col }
     parser:parse(range)
 
-    local seed_node = nil
-    parser:for_each_tree(function(candidate_tree, candidate_language_tree)
-      if seed_node ~= nil or candidate_language_tree:parent() ~= nil then
-        return
-      end
-
-      local node = candidate_tree:root():descendant_for_range(start_row, start_col, end_row, end_col)
-      while node and not node:named() do
-        node = node:parent()
-      end
-      seed_node = node
-    end)
-
-    return seed_node
+    local node = parser:node_for_range(range)
+    while node and not node:named() do
+      node = node:parent()
+    end
+    return node
   end
 
   local function treesitter_node_entry(node, around)
@@ -340,8 +236,7 @@ function M.new(opts)
 
   local function expand_treesitter_entry(source_entry)
     local range = { entry_range_for_treesitter(source_entry) }
-    local context = language_tree_for_range(range)
-    local layer = context and context.language_tree
+    local layer = treesitter_textobjects.language_at(current_buffer(), range)
     local from, to = source_entry:from(), source_entry:to()
 
     -- Grow through the active injection before climbing into its host.
@@ -390,48 +285,22 @@ function M.new(opts)
 
   local function selected_or_seed_treesitter_node(source_entry, include_tokens)
     local range = { entry_range_for_treesitter(source_entry) }
-    local context = language_tree_for_range(range)
-    if context then
+    local layer = treesitter_textobjects.language_at(current_buffer(), range)
+    if layer then
       if include_tokens then
-        return context.language_tree:node_for_range(range)
+        return layer:node_for_range(range)
       end
-      return context.language_tree:named_node_for_range(range)
-    end
-  end
-
-  local function edge_named_sibling(node, edge)
-    local current = node
-    while true do
-      local next_node
-      if edge == "first" then
-        next_node = current:prev_named_sibling()
-      else
-        next_node = current:next_named_sibling()
-      end
-      if not next_node then
-        return current
-      end
-      current = next_node
+      return layer:named_node_for_range(range)
     end
   end
 
   local function edge_named_child(node, edge)
-    local child_count = node and node:child_count() or 0
-    if child_count == 0 then
-      return nil
-    end
-
-    local start_index = edge == "first" and 0 or (child_count - 1)
-    local end_index = edge == "first" and (child_count - 1) or 0
-    local step = edge == "first" and 1 or -1
-    for index = start_index, end_index, step do
-      local child = node:child(index)
-      if child and child:named() then
-        return child
+    if node then
+      local index = edge == "first" and 0 or node:named_child_count() - 1
+      if index >= 0 then
+        return node:named_child(index)
       end
     end
-
-    return nil
   end
 
   local function treesitter_sibling_entry(source_entry, direction, count, include_tokens)
@@ -470,7 +339,8 @@ function M.new(opts)
       return source_entry
     end
 
-    return treesitter_node_entry(edge_named_sibling(current_node, edge), true) or source_entry
+    local sibling = edge_named_child(current_node:parent(), edge) or current_node
+    return treesitter_node_entry(sibling, true) or source_entry
   end
 
   local function treesitter_child_entry(source_entry, edge, count)
@@ -489,485 +359,17 @@ function M.new(opts)
     return treesitter_node_entry(current_node, true) or source_entry
   end
 
-  local function load_textobject_query(lang)
-    if textobject_query_cache[lang] ~= nil then
-      return textobject_query_cache[lang]
-    end
-
-    local query = nil
-
-    local query_runtime = vim.g.helix_query_runtime or vim.env.NVIM_HELIX_QUERY_RUNTIME
-    for _, helix_path in ipairs({
-      query_runtime and vim.fs.joinpath(query_runtime, lang, "textobjects.scm") or nil,
-    }) do
-      if helix_path and vim.fn.filereadable(helix_path) == 1 then
-        local content = read_query_with_inherits(helix_path)
-        local ok, parsed = pcall(vim.treesitter.query.parse, lang, content)
-        if ok then
-          query = parsed
-          break
-        end
-      end
-    end
-
-    if not query then
-      local ok, parsed = pcall(vim.treesitter.query.get, lang, "textobjects")
-      if ok then
-        query = parsed
-      end
-    end
-
-    textobject_query_cache[lang] = { query = query }
-    return textobject_query_cache[lang]
-  end
-
-  local function resolved_capture_name(query, names)
-    for _, name in ipairs(names) do
-      for _, capture in ipairs(query.captures or {}) do
-        if capture == name then
-          return name
-        end
-      end
-    end
-    return nil
-  end
-
-  local function grouped_capture_ranges(query, root, capture_name)
-    if not capture_name then
-      return {}
-    end
-
-    local capture_id = nil
-    for id, capture in ipairs(query.captures or {}) do
-      if capture == capture_name then
-        capture_id = id
-        break
-      end
-    end
-    if not capture_id then
-      return {}
-    end
-
-    local ranges = {}
-    for _, match, _ in query:iter_matches(root, current_buffer(), 0, -1) do
-      local nodes = match[capture_id]
-      if nodes then
-        if nodes.type then
-          nodes = { nodes }
-        end
-        if #nodes > 0 then
-          local start_row, start_col = nodes[1]:start()
-          local end_row, end_col = nodes[#nodes]:end_()
-          local start_pos = char_pos_from_byte_col0(start_row + 1, start_col)
-          local end_boundary = char_pos_from_byte_col0(end_row + 1, end_col)
-          local end_pos = pos_equal(start_pos, end_boundary) and start_pos or position.prev_pos(current_buffer(), end_boundary)
-          ranges[#ranges + 1] = {
-            start_pos = start_pos,
-            end_pos = end_pos,
-            start_byte = start_col,
-            end_byte = end_col,
-            start_row0 = start_row,
-            end_row0 = end_row,
-          }
-        end
-      end
-    end
-
-    return ranges
-  end
-
-  local function capture_names_for_object(object_name, around)
-    local suffixes = around and { ".around", ".outer" } or { ".inside", ".inner" }
-    local names = {}
-    for _, suffix in ipairs(suffixes) do
-      names[#names + 1] = object_name .. suffix
-    end
-    return names
-  end
-
-  local function capture_names_for_goto(object_name)
-    return {
-      object_name .. ".movement",
-      object_name .. ".around",
-      object_name .. ".inside",
-      object_name .. ".outer",
-    }
-  end
-
-  local function capture_region_for_entry(object_name, source_entry, around)
-    local context = language_context_for_entry(source_entry)
-    if not context then
-      return nil
-    end
-
-    local loaded = load_textobject_query(context.lang)
-    local query = loaded and loaded.query or nil
-    if not query then
-      return nil
-    end
-
-    local root = context.tree:root()
-    local capture_name = resolved_capture_name(query, capture_names_for_object(object_name, around))
-    if not capture_name then
-      return nil
-    end
-
-    local best = nil
-    for _, candidate in ipairs(grouped_capture_ranges(query, root, capture_name)) do
-      if pos_leq(candidate.start_pos, source_entry:start_cell()) and pos_leq(source_entry:end_cell(), candidate.end_pos) then
-        if not best or region_span(candidate) < region_span(best) then
-          best = candidate
-        end
-      end
-    end
-
-    return best
-  end
-
-  local function goto_capture_region_for_entry(object_name, source_entry, direction, count)
-    local context = language_context_for_entry(source_entry)
-    if not context then
-      return source_entry
-    end
-
-    local loaded = load_textobject_query(context.lang)
-    local query = loaded and loaded.query or nil
-    if not query then
-      return source_entry
-    end
-
-    local root = context.tree:root()
-    local capture_name = resolved_capture_name(query, capture_names_for_goto(object_name))
-    if not capture_name then
-      return source_entry
-    end
-
-    local candidate_regions = grouped_capture_ranges(query, root, capture_name)
-
-    local function cursor_byte_pos(entry)
-      local line = line_text(entry:cursor()[1])
-      return position.byte_col0_from_grapheme_col(line, entry:cursor()[2])
-    end
-
-    local function region_for_cursor(entry)
-      local cursor_pos = entry:cursor()
-      local byte_pos = cursor_byte_pos(entry)
-      local best = nil
-      for _, candidate in ipairs(candidate_regions) do
-        if direction == "forward" then
-          if candidate.start_row0 > cursor_pos[1] - 1 or (candidate.start_row0 == cursor_pos[1] - 1 and candidate.start_byte > byte_pos) then
-            if not best or candidate.start_row0 < best.start_row0 or (candidate.start_row0 == best.start_row0 and candidate.start_byte < best.start_byte) or (candidate.start_row0 == best.start_row0 and candidate.start_byte == best.start_byte and candidate.end_byte > best.end_byte) then
-              best = candidate
-            end
-          end
-        else
-          if candidate.end_row0 < cursor_pos[1] - 1 or (candidate.end_row0 == cursor_pos[1] - 1 and candidate.end_byte < byte_pos) then
-            if not best or candidate.end_row0 > best.end_row0 or (candidate.end_row0 == best.end_row0 and candidate.end_byte > best.end_byte) or (candidate.end_row0 == best.end_row0 and candidate.end_byte == best.end_byte and candidate.start_byte < best.start_byte) then
-              best = candidate
-            end
-          end
-        end
-      end
-      return best
-    end
-
-    local current = source_entry
-    for _ = 1, count do
-      local region = region_for_cursor(current)
-      if not region then
-        break
-      end
-      if direction == "forward" then
-        current = span_from_cells(region.start_pos, region.end_pos)
-      else
-        current = span_from_cells(region.end_pos, region.start_pos)
-      end
-    end
-
-    return current
-  end
-
-  local function textobject_word_entry(source_entry, around, long)
-    local row, cursor_col = unpack(source_entry:cursor())
-    local line = line_text(row)
-
-    local function kind_at(col)
-      local category = word.category(position.grapheme_at(line, col))
-      if long and category and category ~= "space" then
-        return "word"
-      end
-      return category
-    end
-
-    local kind = kind_at(cursor_col)
-    if not kind or kind == "space" then
-      return source_entry
-    end
-
-    local start_col = cursor_col
-    while kind_at(start_col - 1) == kind do
-      start_col = start_col - 1
-    end
-
-    local end_col = cursor_col
-    while kind_at(end_col + 1) == kind do
-      end_col = end_col + 1
-    end
-
-    if around then
-      if kind_at(end_col + 1) == "space" then
-        repeat
-          end_col = end_col + 1
-        until kind_at(end_col + 1) ~= "space"
-      else
-        while kind_at(start_col - 1) == "space" do
-          start_col = start_col - 1
-        end
-      end
-    end
-    return span_from_cells({ row, start_col }, { row, end_col })
-  end
-
-  local function line_is_blank(row)
-    return line_text(row):match("^%s*$") ~= nil
-  end
-
-  local function line_is_empty(row)
-    return line_text(row) == ""
-  end
-
-  local function indent_level_for_line_text(line)
-    local tab_width = vim.bo[current_buffer()].tabstop
-    local indent_width = vim.bo[current_buffer()].shiftwidth
-    if indent_width == 0 then
-      indent_width = vim.bo[current_buffer()].tabstop
-    end
-
-    local len = 0
-    for i = 1, position.grapheme_count(line) do
-      local ch = position.grapheme_at(line, i)
-      if ch == "\t" then
-        local step = tab_width - (len % tab_width)
-        len = len + step
-      elseif ch == " " then
-        len = len + 1
-      else
-        break
-      end
-    end
-
-    return math.floor(len / math.max(indent_width, 1))
-  end
-
-  local function textobject_paragraph_entry(source_entry, around)
-    local count = vim.v.count1
-    local last_row = vim.api.nvim_buf_line_count(current_buffer())
-    local row = source_entry:cursor()[1]
-
-    local function paragraph_start_at_or_before(target_row)
-      local start_row = target_row
-      while start_row > 1 and not line_is_blank(start_row - 1) do
-        start_row = start_row - 1
-      end
-      return start_row
-    end
-
-    local function paragraph_end_at_or_after(target_row)
-      local end_row = target_row
-      while end_row < last_row and not line_is_blank(end_row + 1) do
-        end_row = end_row + 1
-      end
-      return end_row
-    end
-
-    local function blank_block_bounds(target_row)
-      local start_row = target_row
-      local end_row = target_row
-
-      while start_row > 1 and line_is_blank(start_row - 1) do
-        start_row = start_row - 1
-      end
-      while end_row < last_row and line_is_blank(end_row + 1) do
-        end_row = end_row + 1
-      end
-
-      return start_row, end_row
-    end
-
-    local function paragraph_entry(start_row, end_row, include_trailing_blank_lines)
-      if include_trailing_blank_lines then
-        while end_row < last_row and line_is_blank(end_row + 1) do
-          end_row = end_row + 1
-        end
-      end
-
-      return span_from_cells({ start_row, 1 }, { end_row, line_cursor_max_column(end_row) })
-    end
-
-    local function paragraph_rows_from_row(target_row)
-      local start_row = paragraph_start_at_or_before(target_row)
-      local end_row = paragraph_end_at_or_after(target_row)
-      return start_row, end_row
-    end
-
-    local function extend_paragraphs_forward(start_row, end_row)
-      local paragraphs = 1
-      local search_row = end_row + 1
-
-      while paragraphs < count and search_row <= last_row do
-        while search_row <= last_row and line_is_blank(search_row) do
-          search_row = search_row + 1
-        end
-
-        if search_row > last_row then
-          break
-        end
-
-        end_row = paragraph_end_at_or_after(search_row)
-        paragraphs = paragraphs + 1
-        search_row = end_row + 1
-      end
-
-      return start_row, end_row
-    end
-
-    if line_is_blank(row) then
-      local blank_start_row, blank_end_row = blank_block_bounds(row)
-      local next_row = blank_end_row < last_row and blank_end_row + 1 or nil
-      local prev_row = blank_start_row > 1 and blank_start_row - 1 or nil
-
-      if next_row and not line_is_blank(next_row) then
-        local start_row, end_row = paragraph_rows_from_row(next_row)
-        start_row, end_row = extend_paragraphs_forward(start_row, end_row)
-        return paragraph_entry(start_row, end_row, around)
-      end
-
-      if prev_row and not line_is_blank(prev_row) then
-        local start_row, end_row = paragraph_rows_from_row(prev_row)
-        start_row, end_row = extend_paragraphs_forward(start_row, end_row)
-        return paragraph_entry(start_row, end_row, around)
-      end
-
-      return span_from_cells({ blank_start_row, 1 }, { blank_end_row, line_cursor_max_column(blank_end_row) })
-    end
-
-    local start_row, end_row = paragraph_rows_from_row(row)
-    start_row, end_row = extend_paragraphs_forward(start_row, end_row)
-    return paragraph_entry(start_row, end_row, around)
-  end
-
-  local function textobject_indentation_entry(source_entry, around)
-    local count = vim.v.count1
-    local last_row = vim.api.nvim_buf_line_count(current_buffer())
-    local line_start = source_entry:start_cell()[1]
-    local line_end = source_entry:end_cell()[1]
-    local min_indent = nil
-
-    for row = line_start, line_end do
-      local line = line_text(row)
-      if line ~= "" then
-        local indent = indent_level_for_line_text(line)
-        min_indent = min_indent and math.min(min_indent, indent) or indent
-      end
-    end
-
-    if min_indent == nil then
-      return source_entry
-    end
-
-    min_indent = min_indent + 1 - count
-
-    while line_start > 1 do
-      local row = line_start - 1
-      local line = line_text(row)
-      local indent = indent_level_for_line_text(line)
-      local empty = line_is_empty(row)
-      if (min_indent > 0 and indent >= min_indent) or (min_indent == 0 and not empty) or (around and empty) then
-        line_start = row
-      else
-        break
-      end
-    end
-
-    while line_end < last_row do
-      local row = line_end + 1
-      local line = line_text(row)
-      local indent = indent_level_for_line_text(line)
-      local empty = line_is_empty(row)
-      if (min_indent > 0 and indent >= min_indent) or (min_indent == 0 and not empty) or (around and empty) then
-        line_end = row
-      else
-        break
-      end
-    end
-
-    if not around then
-      while line_end > line_start and line_is_empty(line_end) do
-        line_end = line_end - 1
-      end
-    end
-
-    local end_col = position.text_end_column(current_buffer(), line_end)
-    return span_from_cells({ line_start, 1 }, { line_end, end_col })
-  end
-
-  local function textobject_change_entry(source_entry)
-    local cache = require("gitsigns.cache").cache[current_buffer()]
-    if not cache then
-      return source_entry
-    end
-
-    local hunks = cache:get_hunks(false, false)
-    if not hunks then
-      return source_entry
-    end
-
-    local row = source_entry:cursor()[1]
-    local hunk = require("gitsigns.hunks").find_hunk(row, hunks)
-    if not hunk or not hunk.added then
-      return source_entry
-    end
-
-    local start_row = math.max(hunk.added.start, 1)
-    local end_row = math.max(hunk.vend, start_row)
-    end_row = math.min(end_row, vim.api.nvim_buf_line_count(current_buffer()))
-    return span_from_cells({ start_row, 1 }, { end_row, line_cursor_max_column(end_row) })
-  end
-
-  local function base_textobject_entry(source_entry, char, around)
-    if char == "w" then
-      return textobject_word_entry(source_entry, around, false)
-    end
-    if char == "W" then
-      return textobject_word_entry(source_entry, around, true)
+  local function base_textobject_entry(source_entry, char, around, context)
+    if context.words then
+      return context.words(source_entry, around)
     end
     if char == "p" then
-      return textobject_paragraph_entry(source_entry, around)
+      local first, last = context.paragraphs:textobject_span(source_entry:cursor()[1], around, vim.v.count1)
+      return span_from_cells(first, last)
     end
-    if char == "i" then
-      return textobject_indentation_entry(source_entry, around)
-    end
-    if char == "g" then
-      return textobject_change_entry(source_entry)
-    end
-
-    local ts_objects = {
-      t = "class",
-      f = "function",
-      a = "parameter",
-      c = "comment",
-      T = "test",
-      e = "entry",
-      x = "xml-element",
-    }
-    local object_name = ts_objects[char]
-    if object_name then
-      local region = capture_region_for_entry(object_name, source_entry, around)
-      if region then
-        local entry = span_from_cells(region.start_pos, region.end_pos)
-        return entry
-      end
-      return source_entry
+    local object = capture_objects[char]
+    if object then
+      return (context.captures and context.captures.containing(source_entry, object, around)) or source_entry
     end
 
     if char == "z" then
@@ -996,18 +398,14 @@ function M.new(opts)
     return source_entry
   end
 
-  local function repeated_textobject_source_entry(source_entry, char)
-    if not state.preview_active() then
-      return source_entry
-    end
-
+  local function repeated_textobject_source_entry(source_entry, char, context)
     local probe_entry = source_entry
     if not entry_is_point(source_entry) then
       local probe_point = entry_forward(source_entry) and position.prev_pos(current_buffer(), source_entry:end_cell()) or position.next_pos(current_buffer(), source_entry:start_cell())
       probe_entry = range_module.cursor_cell(current_buffer(), probe_point)
     end
 
-    local whole_entry = base_textobject_entry(probe_entry, char, true)
+    local whole_entry = base_textobject_entry(probe_entry, char, true, context)
     if not whole_entry then
       return source_entry
     end
@@ -1030,13 +428,13 @@ function M.new(opts)
     return range_module.cursor_cell(current_buffer(), target_point)
   end
 
-  local function textobject_entry(source_entry, char, around)
+  local function textobject_entry(source_entry, char, around, context, repeated)
     local repeated_source_entry = source_entry
-    if char ~= "m" and char ~= "z" and char ~= "Z" and char:match("[%w_]") then
-      repeated_source_entry = repeated_textobject_source_entry(source_entry, char)
+    if repeated then
+      repeated_source_entry = repeated_textobject_source_entry(source_entry, char, context)
     end
 
-    local entry = base_textobject_entry(repeated_source_entry, char, around)
+    local entry = base_textobject_entry(repeated_source_entry, char, around, context)
     if not same_entry(repeated_source_entry, source_entry) and same_entry(entry, repeated_source_entry) then
       return source_entry
     end
@@ -1044,20 +442,48 @@ function M.new(opts)
     return entry
   end
 
-  function match.select_textobject_at_point(point, char, around)
-    local source_entry = range_module.cursor_cell(current_buffer(), point)
-    return base_textobject_entry(source_entry, char, around)
-  end
-
-  function match.select_textobject_char(char, around)
+  local function select_textobject_char(char, around, indent_count)
     if not char or char == "" then
       return
     end
 
-    local source = current_selection()
+    local preview = state.preview_selection()
+    local select_entry
+    local selects_word = char == "w" or char == "W"
+    if char == "g" then
+      select_entry = changes.textobject(current_buffer())
+      if not select_entry then
+        return
+      end
+    elseif char == "i" then
+      select_entry = indentation.textobject(current_buffer(), indent_count, around)
+    else
+      local buffer = current_buffer()
+      local context = {
+        words = selects_word and word_object.new(buffer, char == "W"),
+        paragraphs = char == "p" and paragraph.scan(buffer),
+        captures = capture_objects[char] and treesitter_textobjects.new(buffer),
+      }
+      local repeated = preview and char ~= "m" and char ~= "z" and char ~= "Z" and char:match("[%w_]")
+      select_entry = function(entry)
+        return textobject_entry(entry, char, around, context, repeated)
+      end
+    end
+
+    local source = preview or current_selection()
+    local extend = state.extend_mode_active()
     local selection = source:transform(function(source_entry)
-      local target_entry = textobject_entry(source_entry, char, around)
-      if state.extend_mode_active() then
+      local target_entry = select_entry(source_entry)
+      if extend then
+        if char == "i" or selects_word then
+          if source_entry == target_entry then
+            return source_entry
+          end
+          if selects_word and source_entry:direction() < 0 then
+            target_entry = target_entry:reversed()
+          end
+          return source_entry:merge(target_entry)
+        end
         return extend_entry_with_target(source_entry, target_entry)
       end
       return target_entry
@@ -1067,27 +493,46 @@ function M.new(opts)
   end
 
   local function select_textobject_preview(around)
+    local count = vim.v.count1
     local char = getcharstr()
-    match.select_textobject_char(char, around)
+    if not char then
+      return
+    end
+
+    repeat_motion.remember(function()
+      select_textobject_char(char, around, count)
+    end)
+    select_textobject_char(char, around, count)
   end
 
-  function match.goto_textobject(object_name, direction, count_override)
-    local source = current_selection()
+  function match.goto_textobject(object_name, direction, count_override, repetitions)
+    local scan = treesitter_textobjects.new(current_buffer())
     local count = count_override or vim.v.count1
-    local selection = source:transform(function(source_entry)
-      local target = goto_capture_region_for_entry(object_name, source_entry, direction, count)
-      if not state.extend_mode_active() or target == source_entry then
-        return target
+    for _ = 1, repetitions or 1 do
+      local source = current_selection()
+      local moved = false
+      local extend = state.extend_mode_active()
+      local selection = source:transform(function(entry)
+        local target = scan and scan.jump(entry, object_name, direction, count) or entry
+        if target == entry then
+          return entry
+        end
+        moved = true
+        if not extend then
+          return target
+        end
+        local anchor = entry:anchor_cell()
+        local cursor = pos_before(target:end_cell(), anchor) and target:start_cell() or target:end_cell()
+        return span_from_cells(anchor, cursor)
+      end)
+
+      state.set_preview_selection(selection)
+      if not extend then
+        state.exit_extend_mode()
       end
-
-      local anchor = source_entry:anchor_cell()
-      local cursor = pos_before(target:end_cell(), anchor) and target:start_cell() or target:end_cell()
-      return span_from_cells(anchor, cursor)
-    end)
-
-    state.set_preview_selection(selection)
-    if not state.extend_mode_active() then
-      state.exit_extend_mode()
+      if not moved then
+        break
+      end
     end
   end
 
@@ -1812,13 +1257,12 @@ function M.new(opts)
   end
 
   local function find_surround_with_treesitter_for_target(target_entry, char, count, allow_exact_current_region)
-    local context = language_context_for_entry(target_entry)
+    local context = treesitter_textobjects.context_for_entry(current_buffer(), target_entry)
     if not context then
       return nil
     end
 
-    local cursor_range = entry_cursor_range(target_entry)
-    local node = context.language_tree:node_for_range(cursor_range)
+    local node = context.language_tree:node_for_range(context.coordinates)
       or find_treesitter_seed_node(target_entry, context.tree, context.language_tree)
     if not node then
       return nil
@@ -2234,6 +1678,7 @@ function M.new(opts)
   end
 
   function match.goto_match()
+    repeat_motion.remember(match.goto_match)
     if state.preview_active() and state.extend_mode_active() then
       state.set_preview_selection(current_preview_selection():transform(function(entry)
         return span_from_cells(entry:anchor_cell(), matching_pair_target(entry:cursor()))

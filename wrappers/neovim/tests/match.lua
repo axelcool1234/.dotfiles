@@ -598,6 +598,37 @@ local cases = {
     end,
   },
   {
+    name = "word objects distinguish word separators from around padding",
+    run = function()
+      reset_case({ "x alpha\u{1680}beta" }, "text", 1, 2)
+      run_keys("maw")
+      assert_equal(selection_texts(), { " alpha" }, "maw should prefer leading padding when Ogham space follows the word")
+
+      reset_case({ "alpha\u{200B}beta" }, "text", 1, 0)
+      run_keys("miW")
+      assert_equal(selection_texts(), { "alpha\u{200B}beta" }, "miW should include the format character within the WORD")
+
+      reset_case({ "alpha \u{0301}  beta" }, "text", 1, 0)
+      run_keys("maw")
+      assert_equal(selection_texts(), { "alpha \u{0301}" }, "maw should include the whole boundary grapheme and stop at its combining mark")
+    end,
+  },
+  {
+    name = "word objects at EOF and on backward selections",
+    run = function()
+      reset_case({ "alpha beta" }, "text", 1, 0)
+      run_keys({ "99l", "miw" })
+      assert_equal(selection_texts(), { "beta" }, "miw should look back from the empty end of an unterminated line")
+
+      reset_case({ "alpha beta" }, "text", 1, 0)
+      run_keys({ "%", "sph|et<CR>", "<M-;>", "v", "miw" })
+      assert_equal(selection_texts(), { "alpha", "beta" }, "miw should extend both selections to their words")
+      for _, entry in ipairs(helix.current_selection().ranges) do
+        assert_equal(entry:direction(), -1, "miw in Select mode should preserve a backward selection")
+      end
+    end,
+  },
+  {
     name = "map advances to next paragraph when repeated",
     run = function()
       reset_case({ "first", "", "second", "", "third", "" }, "text", 1, 0)
@@ -637,6 +668,30 @@ local cases = {
       reset_case({ "last two", "", "paragraph", "", "without whitespaces", "", "after" }, "text", 3, 0)
       run_keys("2map")
       assert_equal(selection_texts(), { "paragraph\n\nwithout whitespaces\n\n" }, "2map should select two paragraphs including the trailing blank block")
+    end,
+  },
+  {
+    name = "paragraph textobjects share boundaries across rows and refresh after edits",
+    run = function()
+      local lines = { "TAG first" }
+      for row = 2, 129 do
+        lines[row] = row == 129 and "TAG last" or "continuation"
+      end
+      lines[130] = "\t\v"
+      lines[131] = "tail"
+      reset_case(lines, "text", 1, 0)
+      helix.select_whole_buffer()
+      helix.select_regex_matches("TAG")
+      assert_equal(helix.current_selection():len(), 2, "heads should start on either side of the read boundary")
+      run_keys("mip")
+      local paragraph = table.concat(lines, "\n", 1, 129) .. "\n"
+      assert_equal(selection_texts(), { paragraph }, "both heads should select the same paragraph")
+
+      run_keys("<Esc>")
+      vim.api.nvim_buf_set_lines(0, 129, 130, true, { "continued" })
+      vim.api.nvim_win_set_cursor(0, { 1, 0 })
+      run_keys("mip")
+      assert_equal(selection_texts(), { paragraph .. "continued\ntail" }, "an edited separator should join the paragraphs")
     end,
   },
   {
@@ -872,6 +927,25 @@ local cases = {
     end,
   },
   {
+    name = "indentation textobjects keep backward ranges and stop at a trailing blank row",
+    run = function()
+      reset_case({ "header", "    \u{0301}x", "\tTAG\0界", "", "tail" }, "text", 3, 1)
+      vim.bo.tabstop = 4
+      vim.bo.shiftwidth = 4
+      vim.bo.vartabstop = ""
+      run_keys("mii")
+      assert_equal(helix.current_selection():texts(), { "    \u{0301}x\n\tTAG\0界" },
+        "mii should count all leading spaces, including one followed by a combining mark")
+
+      vim.bo.vartabstop = "2,2"
+      helix.flip_selection_direction()
+      run_keys("mai")
+      assert_equal(helix.current_selection():texts(), { "    \u{0301}x\n\tTAG\0界\n" },
+        "mai should end at the blank row's start and measure tabs at fixed tab stops")
+      assert_equal(helix.primary_range():direction(), -1, "mai should preserve a backward range")
+    end,
+  },
+  {
     name = "mii respects markdown two-space list indentation",
     run = function()
       reset_case({
@@ -891,21 +965,15 @@ local cases = {
     name = "mag selects whole hunk",
     run = function()
       reset_case({ "one", "two", "three", "four" }, "text", 2, 1)
-      local cache = require("gitsigns.cache").cache
-      local bufnr = vim.api.nvim_get_current_buf()
-      cache[bufnr] = {
-        get_hunks = function()
-          return {
-            {
-              added = { start = 2, count = 2 },
-              vend = 3,
-            },
-          }
-        end,
-      }
-      run_keys("mag")
+      local signs = require("gitsigns")
+      local original = signs.get_hunks
+      signs.get_hunks = function()
+        return { { added = { start = 2, count = 2 } } }
+      end
+      local ok, err = pcall(run_keys, "mag")
+      signs.get_hunks = original
+      assert(ok, err)
       assert_equal(selection_texts(), { "two\nthree\n" }, "mag should select the entire hunk, not just the current line")
-      cache[bufnr] = nil
     end,
   },
   {

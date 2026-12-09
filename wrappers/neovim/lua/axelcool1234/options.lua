@@ -7,6 +7,7 @@ vim.opt.tabstop = 4
 vim.opt.softtabstop = 4
 vim.opt.shiftwidth = 4
 vim.opt.expandtab = true
+vim.opt.copyindent = true -- Preserve source whitespace when copying indentation.
 vim.opt.smartindent = true 
 
 -- vim.opt.swapfile = false

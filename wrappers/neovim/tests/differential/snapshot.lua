@@ -5,6 +5,20 @@ local helix = require("axelcool1234.helix")
 local position = require("axelcool1234.helix.position")
 local buffer = vim.api.nvim_get_current_buf()
 local line_ending = vim.bo[buffer].fileformat == "dos" and "\r\n" or "\n"
+local native_cascade_edits
+local native_namespace
+if arg[8] == "multicursor" then
+  native_cascade_edits = 0
+  native_namespace = vim.api.nvim_create_namespace("nvim.multicursor")
+  vim.api.nvim_buf_attach(buffer, false, {
+    on_lines = function()
+      if vim.v.cascading then
+        native_cascade_edits = native_cascade_edits + 1
+      end
+    end,
+  })
+end
+
 local function line_offset(row)
   return vim.api.nvim_buf_get_offset(buffer, row) + row * (#line_ending - 1)
 end
@@ -13,6 +27,7 @@ local parser
 if arg[6] == "source" then
   -- nvim -l skips plugin startup and filetype detection.
   vim.cmd.runtime("plugin/filetypes.lua")
+  vim.cmd("filetype plugin on")
   vim.cmd.runtime("after/plugin/treesitter.lua")
   if arg[5] == "lsp" then
     vim.cmd.runtime("after/plugin/lsp-config.lua")
@@ -65,6 +80,16 @@ if arg[7] == "logical-lines" then
   vim.wo.wrap = false
 end
 
+if arg[9] == "git" then
+  vim.cmd.runtime("after/plugin/gitsigns.lua")
+  require("gitsigns").attach(buffer)
+  local ready = vim.wait(3000, function()
+    local status = vim.b[buffer].gitsigns_status_dict
+    return status ~= nil and status.added ~= nil
+  end, 10)
+  assert(ready, "Gitsigns did not finish computing the Git fixture's diff")
+end
+
 -- Match the cursor used by Helix when no file position was specified.
 local cursor_byte = tonumber(arg[4]) or 0
 local cursor = { 1, 0 }
@@ -77,7 +102,9 @@ for row, line in ipairs(vim.api.nvim_buf_get_lines(buffer, 0, -1, false)) do
 end
 vim.api.nvim_win_set_cursor(0, cursor)
 local function feed(keys)
-  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(keys, true, true, true), "xt", false)
+  -- Keep typed input out of :normal's execution context so Neovim can
+  -- cascade the recorded Insert commands when a macro is replayed.
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(keys, true, true, true), "xt!", false)
 end
 
 vim.v.errmsg = ""
@@ -90,8 +117,22 @@ end
 if arg[2] ~= "" then
   feed(arg[2])
 end
+if arg[10] and arg[10] ~= "" then
+  for _, batch in ipairs(vim.json.decode(arg[10])) do
+    local drained = false
+    vim.schedule(function()
+      drained = true
+    end)
+    assert(vim.wait(1000, function()
+      return drained
+    end, 1), "input batch did not drain")
+    feed(batch)
+  end
+end
 assert(vim.v.errmsg == "", vim.v.errmsg)
 
+buffer = vim.api.nvim_get_current_buf()
+line_ending = vim.bo[buffer].fileformat == "dos" and "\r\n" or "\n"
 local text = table.concat(vim.api.nvim_buf_get_lines(buffer, 0, -1, false), line_ending)
 local last_row = position.line_count(buffer)
 if position.has_final_newline(buffer) then
@@ -123,4 +164,6 @@ io.stdout:write(vim.json.encode({
   ranges = ranges,
   parser = parser and parser:lang() or vim.NIL,
   lsp = language_servers(),
+  native_cascade_edits = native_cascade_edits,
+  native_cursors_remaining = native_namespace and #vim.api.nvim_buf_get_extmarks(buffer, native_namespace, 0, -1, {}),
 }), "\n")

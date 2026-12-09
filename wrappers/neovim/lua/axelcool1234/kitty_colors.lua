@@ -1,6 +1,6 @@
 local M = {}
 
-function M.get(opts)
+local function read_palette(opts, run)
   opts = opts or {}
   local command = opts.kitty_path or "kitty"
   local window_id = opts.window_id or vim.env.KITTY_WINDOW_ID
@@ -14,7 +14,7 @@ function M.get(opts)
       cmd[#cmd + 1] = "--match=id:" .. window_id
     end
 
-    local result = vim.system(cmd, { text = true }):wait(1000)
+    local result = run(cmd)
     if result.code ~= 0 then
       return nil
     end
@@ -36,6 +36,18 @@ function M.get(opts)
     colors = try(false)
   end
   return colors
+end
+
+function M.get(opts)
+  return read_palette(opts, function(cmd)
+    return vim.system(cmd, { text = true }):wait(1000)
+  end)
+end
+
+function M.get_async(opts)
+  return read_palette(opts, function(cmd)
+    return vim.async.await(3, vim.system, cmd, { text = true, timeout = 1000 })
+  end)
 end
 
 -- Neovim reads these buffer-local overrides when the terminal opens.

@@ -4,7 +4,6 @@ require("axelcool1234.options")
 local pickers = require("axelcool1234.pickers")
 local position = require("axelcool1234.helix.position")
 local state_module = require("axelcool1234.helix.state")
-local headless_insert = require("wrappers.neovim.tests.support.headless_insert")
 
 local function assert_equal(actual, expected, label)
   if not vim.deep_equal(actual, expected) then
@@ -70,8 +69,6 @@ local function feed(keys)
   local termcodes = vim.api.nvim_replace_termcodes(keys, true, false, true)
   vim.api.nvim_feedkeys(termcodes, "xt", false)
 end
-
-local simulate_headless_insert = headless_insert.simulate
 
 local function start_treesitter(filetype)
   vim.bo.filetype = filetype
@@ -144,13 +141,28 @@ local cases = {
     end,
   },
   {
-    name = "Unicode toggle case follows each grapheme and preserves expansions",
+    name = "Unicode toggle case follows each codepoint and preserves expansions",
     run = function()
-      reset_case({ "éΣß中" })
+      reset_case({ "éΣß中 Aͅ👩‍💻" })
       helix.select_whole_buffer()
+      helix.toggle_select_mode()
       helix.toggle_selection_case()
-      assert_equal(current_lines(), { "ÉσSS中" }, "toggle case should use Unicode case properties")
-      assert_equal(selection_texts(), { "ÉσSS中" }, "toggle case should retain a length-changing selection")
+      assert_equal(current_lines(), { "ÉσSS中 aΙ👩‍💻" }, "toggle case should convert cased combining marks independently")
+      assert_equal(selection_texts(), { "ÉσSS中 aΙ👩‍💻" }, "toggle case should retain a length-changing selection")
+      assert_equal(vim.g.helix_mode_label, "NORMAL", "toggle case should leave Select mode")
+
+      reset_case({ "ß" })
+      helix.toggle_selection_case()
+      assert_equal(current_lines(), { "SS" }, "case conversion should expand a character under the cursor")
+      assert_equal(selection_texts(), { "SS" }, "the expanded cursor cell should become a selection")
+
+      reset_case({ "👩‍💻 123 中" })
+      helix.select_whole_buffer()
+      helix.toggle_select_mode()
+      local tick = vim.api.nvim_buf_get_changedtick(0)
+      helix.set_selection_case("upper")
+      assert_equal(vim.api.nvim_buf_get_changedtick(0), tick, "unchanged text should not incur a buffer edit")
+      assert_equal(vim.g.helix_mode_label, "NORMAL", "a no-op case command should leave Select mode")
     end,
   },
   {
@@ -383,6 +395,59 @@ local cases = {
     end,
   },
   {
+    name = "indenting an empty EOF cursor does not shift the previous row",
+    run = function()
+      with_text_file("alpha\n", function()
+        helix.copy_selection_on_adjacent_line(1)
+        helix.rotate_selections("backward")
+        helix.remove_primary_selection()
+        assert_equal(helix.primary_range():cursor(), { 2, 1 }, "the cursor should be on the logical EOF row")
+        helix.shift_right()
+        assert_equal(current_lines(), { "alpha" }, "the physical row above EOF should not shift")
+        assert_equal(helix.primary_range():cursor(), { 2, 1 }, "the cursor should stay at EOF")
+      end)
+    end,
+  },
+  {
+    name = "line-boundary insertion can edit the logical EOF row with another cursor",
+    run = function()
+      for _, key in ipairs({ "I", "A" }) do
+        with_text_file("  alpha\n", function()
+          vim.bo.autoindent = true
+          vim.api.nvim_win_set_cursor(0, { 1, 0 })
+          feed("C" .. key .. "Z<Esc>")
+          local physical = key == "I" and "  Zalpha" or "  alphaZ"
+          assert_equal(current_lines(), { physical, "  Z" }, "both physical and EOF rows should receive the text")
+          assert_equal(vim.bo.endofline, false, "the final newline should separate the two edited rows")
+          assert_equal(helix.primary_range():cursor(), { 2, 4 }, "the EOF cursor should remain at its new endpoint")
+          helix.undo()
+          assert_equal(current_lines(), { "  alpha" }, "undo should restore the physical rows")
+          assert_equal(vim.bo.endofline, true, "undo should restore the logical EOF row")
+          helix.redo()
+          assert_equal(current_lines(), { physical, "  Z" }, "redo should restore both insertions")
+          assert_equal(vim.bo.endofline, false, "redo should restore the unterminated last row")
+        end)
+      end
+    end,
+  },
+  {
+    name = "escaping line-boundary insertion leaves a clean empty EOF row",
+    run = function()
+      with_text_file("alpha\n", function()
+        local seq = vim.fn.changenr()
+        feed("C(<M-,>A<Esc>")
+        assert_equal(current_lines(), { "alpha" }, "the empty EOF row should return to its logical form")
+        assert_equal(vim.bo.endofline, true, "the final newline should remain")
+        assert_equal(vim.bo.modified, false, "escaping should leave the file clean")
+        assert_equal(helix.primary_range():cursor(), { 2, 1 }, "the cursor should stay on the logical EOF row")
+        assert_equal(vim.fn.changenr(), seq, "undo should remain at the same change after escaping")
+        feed("U")
+        assert_equal(current_lines(), { "alpha" }, "redoing a temporary EOF operation should not add a line")
+        assert_equal(vim.bo.endofline, true, "redo should leave the original final newline in place")
+      end)
+    end,
+  },
+  {
     name = "backward word motions face backward at the start of the file",
     run = function()
       for _, key in ipairs({ "b", "B" }) do
@@ -458,6 +523,25 @@ local cases = {
         assert_equal(selection:texts(), { "beaa\na" }, "overlapping find results should merge")
         assert_equal(selection:primary():direction(), 1, "a forward result and a backward miss should merge forward")
         feed("h")
+      end)
+    end,
+  },
+  {
+    name = "find motions count scalars and select whole graphemes across lines",
+    run = function()
+      with_text_file("x é\n\te e\n", function()
+        feed("2fe")
+        assert_equal(helix.primary_range():cursor(), { 2, 2 }, "the e in the accented grapheme should count as the first match")
+        feed("2Fe")
+        assert_equal(helix.primary_range():cursor(), { 2, 2 }, "a backward search should leave the cursor in place when the count is unavailable")
+        feed("Fe")
+        assert_equal(helix.primary_range():cursor(), { 1, 3 }, "a backward search should land on the whole accented grapheme")
+        assert_equal(helix.primary_range():text(), "é\n\te", "the range should include the complete grapheme at its edge")
+      end)
+      with_text_file("xy\r\né e\r\n", function()
+        feed("2lt́")
+        assert_equal(helix.primary_range():cursor(), { 2, 1 }, "till from a newline should skip one scalar on the next line")
+        assert_equal(helix.primary_range():text(), "\né", "the till range should end with the complete composed cell")
       end)
     end,
   },
@@ -594,6 +678,86 @@ local cases = {
     end,
   },
   {
+    name = "replace accepts line breaks and cancels on navigation keys",
+    run = function()
+      reset_case({ "abc" })
+      feed("vr<Left>")
+      assert_equal(current_lines(), { "abc" }, "a navigation key should cancel r")
+      assert_equal(vim.g.helix_mode_label, "SELECT", "cancel should preserve Select mode")
+      feed("r<CR>")
+      assert_equal(current_lines(), { "", "bc" }, "r and Enter should insert a line break")
+      assert_equal(selection_texts(), { "\n" }, "r should select the inserted line break")
+      assert_equal(vim.g.helix_mode_label, "NORMAL", "a completed replacement should exit Select mode")
+      helix.undo()
+      assert_equal(current_lines(), { "abc" }, "undo should restore the replaced cell")
+      helix.redo()
+      assert_equal(selection_texts(), { "\n" }, "redo should restore the line-break selection")
+    end,
+  },
+  {
+    name = "adjacent replacements retain Helix's result spans",
+    run = function()
+      reset_case({ "ab" })
+      helix.select_whole_buffer()
+      helix.select_regex_matches("[ab]")
+      helix.rotate_selections("forward")
+      feed("r界")
+      assert_equal(selection_texts(), { "界", "界" }, "the touching selections should survive a same-length replacement")
+      assert_equal(helix.current_selection().primary_index, 2, "replacement should keep the rotated primary")
+      helix.undo()
+      assert_equal(selection_texts(), { "a", "b" }, "undo should restore the original touching selections")
+      helix.redo()
+      assert_equal(selection_texts(), { "界", "界" }, "redo should restore the distinct replacement ranges")
+
+      reset_case({ "aéb" })
+      helix.select_whole_buffer()
+      helix.select_regex_matches("a|é|b")
+      feed("r界")
+      assert_equal(selection_texts(), { "界界界", "" }, "a shorter scalar run should keep the empty selection at EOF")
+    end,
+  },
+  {
+    name = "adjacent replacements keep newline and EOF result spans",
+    run = function()
+      reset_case({ "ab", "xy" })
+      vim.bo.fileformat = "dos"
+      vim.bo.endofline = true
+      helix.select_whole_buffer()
+      helix.select_regex_matches("[ab]")
+      helix.rotate_selections("forward")
+      feed("r<CR>")
+      assert_equal(current_lines(), { "", "", "", "xy" }, "Enter should insert two physical breaks")
+      assert_equal(selection_texts(), { "\n", "\n" }, "the result should contain two distinct newline cells")
+      assert_equal(helix.primary_range():cursor(), { 3, 1 }, "the CRLF run should select the original break after the inserted pair")
+      helix.undo()
+      assert_equal(selection_texts(), { "a", "b" }, "undo should restore the touching source spans")
+      helix.redo()
+      assert_equal(helix.primary_range():cursor(), { 3, 1 }, "redo should restore the newline primary")
+
+      reset_case({ "ab" })
+      vim.bo.fileformat = "unix"
+      vim.bo.endofline = true
+      helix.select_whole_buffer()
+      helix.select_regex_matches([[a|b|\n]])
+      feed("r界")
+      assert_equal(current_lines(), { "界界界" }, "replacing a final LF should keep the replacement in the last row")
+      assert_equal(vim.bo.endofline, false, "replacing the final LF should clear endofline")
+      assert_equal(selection_texts(), { "界", "界" }, "the result should retain the first and final selected cells")
+    end,
+  },
+  {
+    name = "character replacement skips empty selections",
+    run = function()
+      reset_case({ " abc" })
+      helix.select_whole_buffer()
+      helix.split_selection_by_regex("^ ")
+      assert_equal(selection_texts(), { "", "abc" }, "the split should leave an empty range before the first span")
+      feed("r界")
+      assert_equal(current_lines(), { " 界界界" }, "replacement should edit only the nonempty selection")
+      assert_equal(selection_texts(), { "", "界界界" }, "replacement should keep the empty range")
+    end,
+  },
+  {
     name = "point replace and newline edits keep their undo selections separate from older edits",
     run = function()
       local edit_cases = {
@@ -652,14 +816,17 @@ local cases = {
       helix.select_whole_buffer()
       helix.select_regex_matches("a|c")
       helix.add_newline_relative(1)
-      assert_equal(current_lines(), { "a", "", "b", "c", "" }, "newline below should edit every selection")
+      assert_equal(current_lines(), { "a", "", "b", "c" }, "newline below should insert the interior blank row")
+      assert_equal(position.has_final_newline(0), true, "newline below the unterminated last row should add its line ending")
       assert_equal(selection_texts(), { "a", "c" }, "newline below should preserve selections through shifted rows")
 
       helix.undo()
       assert_equal(current_lines(), { "a", "b", "c" }, "one undo should remove every newline from the command")
+      assert_equal(position.has_final_newline(0), false, "undo should restore the unterminated last row")
       assert_equal(selection_texts(), { "a", "c" }, "newline undo should restore the original multicursors")
       helix.redo()
-      assert_equal(current_lines(), { "a", "", "b", "c", "" }, "one redo should restore every inserted newline")
+      assert_equal(current_lines(), { "a", "", "b", "c" }, "one redo should restore the interior blank row")
+      assert_equal(position.has_final_newline(0), true, "redo should restore the final newline")
       assert_equal(selection_texts(), { "a", "c" }, "newline redo should restore the remapped multicursors")
     end,
   },
@@ -667,8 +834,7 @@ local cases = {
     name = "open line keeps its newline and inserted text in one undo unit",
     run = function()
       reset_case({ "abc" }, 1, 1)
-      helix.open_line_above()
-      simulate_headless_insert("up")
+      feed("Oup<Esc>")
       vim.wait(100)
       assert_equal(current_lines(), { "up", "abc" }, "open line should insert text on its new line")
 
@@ -714,6 +880,75 @@ local cases = {
         helix.jump_forward()
         assert_equal(current_lines(), { "" }, "jumplist navigation should not resurrect an undone insertion")
         assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 0 }, "the saved point should clamp through the undone edit")
+      end)
+    end,
+  },
+  {
+    name = "counted undo and redo restore the selection at the landing revision",
+    run = function()
+      with_text_file("one ! two", function()
+        feed("%sone|two<CR>)<M-;>rXrYrZv")
+        feed("2u")
+        assert_equal(current_lines(), { "XXX ! XXX" }, "2u should undo two active-branch changes")
+        assert_equal(selection_texts(), { "XXX", "XXX" }, "undo should restore both ranges at the landing revision")
+        assert_equal(helix.current_selection().primary_index, 2, "undo should restore the primary")
+        assert_equal(helix.primary_range():direction(), -1, "undo should restore direction")
+        assert_equal(vim.g.helix_mode_label, "SELECT", "undo should keep the active mode")
+
+        feed("2U")
+        assert_equal(current_lines(), { "ZZZ ! ZZZ" }, "2U should redo two active-branch changes")
+        assert_equal(selection_texts(), { "ZZZ", "ZZZ" }, "redo should restore both ranges at the landing revision")
+        assert_equal(helix.current_selection().primary_index, 2, "redo should restore the primary")
+        assert_equal(helix.primary_range():direction(), -1, "redo should restore direction")
+        assert_equal(vim.g.helix_mode_label, "SELECT", "redo should keep the active mode")
+
+        feed("99u")
+        assert_equal(current_lines(), { "one ! two" }, "an excessive undo count should stop at the oldest revision")
+      end)
+    end,
+  },
+  {
+    name = "counted undo treats EOF preparation and Insert as one edit",
+    run = function()
+      with_text_file("  alpha\n", function()
+        vim.bo.autoindent = true
+        vim.api.nvim_win_set_cursor(0, { 1, 2 })
+        helix.set_selection_case("upper")
+        helix.keep_primary_selection_or_cursor()
+        vim.api.nvim_win_set_cursor(0, { 1, 0 })
+        feed("CAZ<Esc>")
+        assert_equal(current_lines(), { "  AlphaZ", "  Z" }, "Insert should edit both the physical and logical EOF rows")
+
+        feed("2u")
+        assert_equal(current_lines(), { "  alpha" }, "2u should undo the whole Insert and the earlier case edit")
+        assert_equal(vim.bo.endofline, true, "undo should restore the logical EOF row")
+        feed("2U")
+        assert_equal(current_lines(), { "  AlphaZ", "  Z" }, "2U should redo both complete edits")
+        assert_equal(vim.bo.endofline, false, "redo should restore the unterminated final row")
+        feed("u")
+        assert_equal(current_lines(), { "  Alpha" }, "one undo should land before the whole Insert")
+      end)
+    end,
+  },
+  {
+    name = "undo follows unsnapshotted native edits",
+    run = function()
+      with_text_file("original", function()
+        helix.select_whole_buffer()
+        for _, line in ipairs({ "first native edit", "second native edit" }) do
+          vim.go.undolevels = vim.go.undolevels
+          vim.api.nvim_buf_set_lines(0, 0, -1, false, { line })
+        end
+        helix.select_whole_buffer()
+
+        feed("u")
+        assert_equal(current_lines(), { "first native edit" }, "undo should visit the intervening native revision")
+        feed("u")
+        assert_equal(current_lines(), { "original" }, "a second undo should reach the original revision")
+        assert_equal(selection_texts(), { "original" }, "the original snapshot should restore its selection")
+        feed("2U")
+        assert_equal(current_lines(), { "second native edit" }, "counted redo should follow both native edits")
+        assert_equal(selection_texts(), { "second native edit" }, "redo should restore the snapshot when it reaches one")
       end)
     end,
   },
@@ -1346,6 +1581,7 @@ local cases = {
       helix.join_selections(true)
       assert_equal(current_lines(), { "a b c d e" }, "Alt-J should collapse intervening empty lines")
       assert_equal(selection_texts(), { " ", " ", " ", " " }, "Alt-J should select every inserted separator")
+      assert_equal(helix.current_selection().primary_index, 1, "Alt-J should make the first inserted space primary")
 
       reset_case({ "aaa   ", "", "bb  ", "", "c " })
       helix.select_whole_buffer()

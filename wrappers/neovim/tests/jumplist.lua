@@ -118,6 +118,98 @@ local cases = {
     end,
   },
   {
+    name = "a deleted saved range selects the next grapheme",
+    run = function()
+      local buffer = fresh_buffer({ "abc👩‍💻tail", "destination" })
+      local jumplist, set_live, restored = new_jumplist(buffer)
+      local backward = range_module.from_span_cells(buffer, { 1, 3 }, { 1, 1 })
+      jumplist.push_snapshot(snapshot(buffer, 1, { backward }), "before deletion")
+
+      vim.api.nvim_buf_set_text(buffer, 0, 0, 0, 3, { "" })
+      set_live(snapshot(buffer, 2))
+      assert_equal(jumplist.jump_backward(), true, "the deletion point should still be reachable")
+      local range = restored().selection:primary()
+      assert_equal(range:text(), "👩‍💻", "the range should cover a complete grapheme at the deletion point")
+      assert_equal(range:direction(), 1, "an entirely deleted backward range should collapse to one forward cell")
+    end,
+  },
+  {
+    name = "replacing an entire saved range keeps its direction through native undo and redo",
+    run = function()
+      for _, backward in ipairs({ false, true }) do
+        local buffer = fresh_buffer({ "pre TAG tail", "destination" })
+        local jumplist, set_live, restored = new_jumplist(buffer)
+        local entry = range_module.from_byte_range(buffer, 0, 4, 0, 7, { backward = backward })
+        jumplist.push_snapshot(snapshot(buffer, 1, { entry }), "before replacement")
+        vim.go.undolevels = vim.go.undolevels
+
+        local function check(text)
+          assert_equal(jumplist.jump_to(1), true, "the saved selection should be reachable")
+          local selected = restored().selection:primary()
+          assert_equal(selected:text(), text, "the jump should cover the replacement")
+          assert_equal(selected:direction(), backward and -1 or 1, "the jump should retain its direction")
+        end
+
+        vim.api.nvim_buf_set_text(buffer, 0, 4, 0, 7, { "短", "end" })
+        set_live(snapshot(buffer, 3))
+        check("短\nend")
+        vim.cmd.undo()
+        check("TAG")
+        vim.cmd.redo()
+
+        vim.api.nvim_buf_set_text(buffer, 1, 3, 1, 3, { "!" })
+        vim.api.nvim_buf_set_text(buffer, 0, 4, 0, 4, { "!" })
+        check("短\nend")
+        jumplist.remove_view(vim.api.nvim_get_current_win())
+      end
+    end,
+  },
+  {
+    name = "a native substitution preserves an exact saved range beside another replacement",
+    run = function()
+      local buffer = fresh_buffer({ "TAGTAG tail", "destination" })
+      local jumplist, set_live, restored = new_jumplist(buffer)
+      local first = range_module.from_byte_range(buffer, 0, 0, 0, 3)
+      local second = range_module.from_byte_range(buffer, 0, 3, 0, 6, { backward = true })
+      jumplist.push_snapshot(snapshot(buffer, 1, { first, second }), "before substitution")
+      vim.api.nvim_win_set_cursor(0, { 1, 0 })
+      vim.cmd("s/TAG/longer/g")
+      set_live(snapshot(buffer, 2))
+      assert_equal(jumplist.jump_backward(), true, "the jump should survive the substitution")
+      local ranges = restored().selection.ranges
+      assert_equal({ ranges[1]:text(), ranges[2]:text() }, { "longer", "longer" }, "the replacement spans should remain separate")
+      assert_equal({ ranges[1]:direction(), ranges[2]:direction() }, { 1, -1 }, "both ranges should keep their direction")
+      jumplist.remove_view(vim.api.nvim_get_current_win())
+    end,
+  },
+  {
+    name = "a missing visual mark removes its jump and adjusts the navigation index",
+    run = function()
+      local buffer = fresh_buffer({ "alpha", "bravo", "charlie", "delta" })
+      local jumplist, set_live, restored = new_jumplist(buffer)
+      jumplist.push_snapshot(snapshot(buffer, 1), "A")
+      local range = range_module.from_span_cells(buffer, { 2, 1 }, { 2, 3 }, {
+        visual_anchor = { 2, 2 },
+        visual_cursor = { 2, 4 },
+      })
+      jumplist.push_snapshot(snapshot(buffer, 2, { range }), "B")
+      jumplist.push_snapshot(snapshot(buffer, 3), "C")
+      set_live(snapshot(buffer, 4))
+      assert_equal(jumplist.jump_backward(), true, "entering the list should land on C")
+
+      local namespace = vim.api.nvim_get_namespaces()["axelcool1234-helix-jumplist"]
+      local marks = vim.api.nvim_buf_get_extmarks(buffer, namespace, { 1, 3 }, { 1, 3 }, {})
+      assert_equal(#marks, 1, "only B's visual cursor should start at this position")
+      assert_equal(vim.api.nvim_buf_del_extmark(buffer, namespace, marks[1][1]), true, "remove the visual cursor")
+
+      local items = jumplist.items()
+      assert_equal({ items[1].reason, items[2].reason, items[3].reason }, { "live", "C", "A" }, "discard only B")
+      assert_equal(items[2].is_current, true, "C should stay current")
+      assert_equal(jumplist.jump_backward(), true, "navigation should skip B")
+      assert_equal(restored().cursor_pos, { 1, 1 }, "the next backward jump should land on A")
+    end,
+  },
+  {
     name = "views are isolated and cloning preserves navigation position",
     run = function()
       local buffer = fresh_buffer({ "a", "b", "c" })
@@ -131,16 +223,61 @@ local cases = {
       jumplist.push_snapshot(snapshot(buffer, 2), "B")
       set_live(snapshot(buffer, 3))
       jumplist.jump_backward(1)
+      local namespace = vim.api.nvim_get_namespaces()["axelcool1234-helix-jumplist"]
+      local marks = vim.api.nvim_buf_get_extmarks(buffer, namespace, 0, -1, {})
       assert_equal(jumplist.clone_view(1, 2), true, "a populated view should clone")
+      assert_equal(vim.api.nvim_buf_get_extmarks(buffer, namespace, 0, -1, {}), marks, "a clone should reuse unchanged marks")
 
       active_view = 2
       assert_equal(jumplist.jump_backward(1), true, "the clone should preserve the source's current position")
       assert_equal(restored().cursor_pos, { 1, 1 }, "the cloned view should navigate independently to A")
       active_view = 1
       assert_equal(#jumplist.items(), 3, "navigating the clone should not mutate the source view")
-      jumplist.remove_view(2)
+      jumplist.push_snapshot(snapshot(buffer, 1), "source branch")
+      assert_equal(#jumplist.items(), 1, "the source can truncate its own history")
+      jumplist.remove_view(1)
       active_view = 2
-      assert_equal(#jumplist.items(), 0, "removing a view should clear its list")
+      assert_equal(#jumplist.items(), 3, "removing the source should retain the clone's marks")
+      assert_equal(jumplist.jump_forward(2), true, "the clone should still be able to return to the live entry")
+      assert_equal(restored().cursor_pos, { 3, 1 }, "the clone should still resolve the live entry")
+      jumplist.remove_view(2)
+      assert_equal(vim.api.nvim_buf_get_extmarks(buffer, namespace, 0, -1, {}), {}, "the last view should release all marks")
+    end,
+  },
+  {
+    name = "a split remaps edited jumps before tracking them in the clone",
+    run = function()
+      local buffer = fresh_buffer({ "abc👩‍💻tail" })
+      local jumplist, _, restored = new_jumplist(buffer, { current_win = function() return 2 end })
+      local deleted = range_module.from_span_cells(buffer, { 1, 1 }, { 1, 3 })
+      jumplist.push_snapshot(snapshot(buffer, 1, { deleted }), "before deletion", 1)
+      vim.api.nvim_buf_set_text(buffer, 0, 0, 0, 3, { "" })
+      jumplist.clone_view(1, 2)
+      vim.api.nvim_buf_set_text(buffer, 0, 0, 0, 0, { "X" })
+
+      assert_equal(jumplist.jump_to(1), true, "the clone should still be able to resolve its jump")
+      assert_equal(restored().selection:primary():text(), "👩‍💻", "the clone should track the remapped grapheme after the next edit")
+      jumplist.remove_view(1)
+      jumplist.remove_view(2)
+    end,
+  },
+  {
+    name = "a split remaps jumps when only the logical final newline changes",
+    run = function()
+      local buffer = fresh_buffer({ "end" })
+      vim.bo[buffer].endofline = true
+      local jumplist = new_jumplist(buffer)
+      local newline = range_module.from_span_cells(buffer, { 1, 4 }, { 1, 4 })
+      jumplist.push_snapshot(snapshot(buffer, 1, { newline }), "final newline", 1)
+      local tick = vim.api.nvim_buf_get_changedtick(buffer)
+      vim.bo[buffer].endofline = false
+      assert_equal(vim.api.nvim_buf_get_changedtick(buffer), tick, "the option does not bump changedtick")
+      jumplist.clone_view(1, 2)
+
+      local namespace = vim.api.nvim_get_namespaces()["axelcool1234-helix-jumplist"]
+      assert_equal(#vim.api.nvim_buf_get_extmarks(buffer, namespace, 0, -1, {}), 2, "the changed EOF should get a fresh mark")
+      jumplist.remove_view(1)
+      jumplist.remove_view(2)
     end,
   },
 }

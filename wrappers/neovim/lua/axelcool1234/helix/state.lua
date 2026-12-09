@@ -2,6 +2,7 @@ local M = {}
 local position = require("axelcool1234.helix.position")
 local range_module = require("axelcool1234.helix.range")
 local selection_module = require("axelcool1234.helix.selection")
+local selection_preview = require("axelcool1234.helix.selection_preview")
 local transaction_module = require("axelcool1234.helix.transaction")
 
 local function current_buffer()
@@ -31,34 +32,10 @@ function M.set_native_goal_column(display_col)
   vim.fn.winrestview({ curswant = display_col - 1 })
 end
 
-local function cursor_preview_cell(buffer, pos)
-  local line = position.line_text(buffer, pos[1])
-  local col = pos[2]
-  local byte_col0 = position.byte_col0_from_grapheme_col(line, col)
-
-  if line ~= "" and col >= 1 and col <= position.grapheme_count(line) then
-    return {
-      text = position.grapheme_at(line, col),
-      extmark_col = byte_col0,
-      end_col = position.byte_col0_from_grapheme_col(line, col + 1),
-    }
-  end
-
-  return {
-    text = " ",
-    extmark_col = math.max(math.min(byte_col0, #line), 0),
-    win_col = vim.fn.strdisplaywidth(position.prefix_by_grapheme_count(line, math.max(col - 1, 0))),
-  }
-end
-
 function M.new(opts)
+  local preview = selection_preview.new()
+  local updating_preview = false
   local state = {
-    preview = {
-      buffer = nil,
-      updating = false,
-      selection_namespace = vim.api.nvim_create_namespace("axelcool1234-helix-selection"),
-      cursor_namespace = vim.api.nvim_create_namespace("axelcool1234-helix-cursor"),
-    },
     view_selections = {},
     extend_mode = false,
     insert_mode = false,
@@ -81,11 +58,7 @@ function M.new(opts)
 
   local function view_selection(win, buffer)
     local bucket = view_bucket(win, false)
-    local saved = bucket and bucket[buffer or current_buffer()] or nil
-    if not saved or not vim.api.nvim_buf_is_valid(saved.buffer) then
-      return nil
-    end
-    return saved
+    return bucket and bucket[buffer or current_buffer()]
   end
 
   local function clear_tracking(saved)
@@ -101,6 +74,7 @@ function M.new(opts)
     local saved = {
       buffer = buffer,
       changedtick = vim.api.nvim_buf_get_changedtick(buffer),
+      endofline = vim.bo[buffer].endofline,
       tracker = transaction_module.track_selection(selection, { affinity = "inside" }),
     }
     bucket[buffer] = saved
@@ -108,44 +82,47 @@ function M.new(opts)
   end
 
   local function resolve_selection(saved)
-    if not saved then
-      return nil
+    if not saved or not vim.api.nvim_buf_is_loaded(saved.buffer) then
+      return
     end
-    local changed = saved.changedtick ~= vim.api.nvim_buf_get_changedtick(saved.buffer)
+    local tick = vim.api.nvim_buf_get_changedtick(saved.buffer)
+    local endofline = vim.bo[saved.buffer].endofline
+    if saved.resolved_tick == tick and saved.resolved_endofline == endofline then
+      return saved.selection
+    end
+
     local selection = saved.tracker:resolve_selection({ keep = true, strict = true })
-    if not selection then
-      return nil
-    end
-    if changed then
+    if selection and tick ~= saved.changedtick then
       for _, range in ipairs(selection.ranges) do
         range.goal_display_col = nil
       end
     end
+    -- 'endofline' changes the logical EOF boundary without changing the tick.
+    saved.resolved_tick = tick
+    saved.resolved_endofline = endofline
+    saved.selection = selection
     return selection
   end
 
   local function active_selection()
-    local saved = view_selection()
-    return resolve_selection(saved)
+    return resolve_selection(view_selection())
   end
 
-  local function clear_render()
-    if state.preview.buffer and vim.api.nvim_buf_is_valid(state.preview.buffer) then
-      vim.api.nvim_buf_clear_namespace(state.preview.buffer, state.preview.selection_namespace, 0, -1)
-      vim.api.nvim_buf_clear_namespace(state.preview.buffer, state.preview.cursor_namespace, 0, -1)
-    end
-    state.preview.buffer = nil
+  local function cursor_selection(buffer, pos)
+    return selection_module.single(buffer, range_module.cursor_cell(buffer, pos))
   end
 
   local function refresh_mode_label()
+    local label = "NORMAL"
     if state.insert_mode then
-      vim.g.helix_mode_label = "INSERT"
+      label = "INSERT"
     elseif state.extend_mode then
-      vim.g.helix_mode_label = "SELECT"
-    else
-      vim.g.helix_mode_label = "NORMAL"
+      label = "SELECT"
     end
-    state.refresh_statusline()
+    if vim.g.helix_mode_label ~= label then
+      vim.g.helix_mode_label = label
+      state.refresh_statusline()
+    end
   end
 
   function state.extend_mode_active()
@@ -189,27 +166,61 @@ function M.new(opts)
   end
 
   function state.preview_active()
-    local selection = active_selection()
-    return selection ~= nil and #selection.ranges > 0
+    return active_selection() ~= nil
   end
 
   function state.selection_for_view(win)
-    local saved = view_selection(win)
-    return resolve_selection(saved)
+    return vim.deepcopy(resolve_selection(view_selection(win)), true)
   end
 
   function state.current_selection()
-    local selection = active_selection()
-    if selection then
-      return selection:copy()
-    end
-    local pos = M.current_pos_1indexed()
-    return selection_module.single(current_buffer(), range_module.cursor_cell(current_buffer(), pos))
+    return state.preview_selection() or cursor_selection(current_buffer(), M.current_pos_1indexed())
   end
 
   function state.preview_selection()
+    -- Callers can change ranges. Keep the cached copy owned by this view.
+    return vim.deepcopy(active_selection(), true)
+  end
+
+  function state.preview_primary_range()
     local selection = active_selection()
-    return selection and selection:copy() or nil
+    if selection then
+      return vim.deepcopy(selection:primary(), true)
+    end
+  end
+
+  function state.primary_range()
+    return state.preview_primary_range() or range_module.cursor_cell(current_buffer(), M.current_pos_1indexed())
+  end
+
+  function state.capture_snapshot()
+    local buffer = current_buffer()
+    local cursor = M.current_pos_1indexed()
+    local preview = state.preview_selection()
+    return {
+      buffer = buffer,
+      cursor_pos = cursor,
+      selection = preview or cursor_selection(buffer, cursor),
+      extend_mode = state.extend_mode,
+      had_preview = preview ~= nil,
+    }
+  end
+
+  function state.matches_snapshot(snapshot, check_cursor)
+    local buffer = current_buffer()
+    if not snapshot or snapshot.buffer ~= buffer or snapshot.extend_mode ~= state.extend_mode then
+      return false
+    end
+
+    local preview = active_selection()
+    if snapshot.had_preview ~= (preview ~= nil) then
+      return false
+    end
+    local cursor = (check_cursor or not preview) and M.current_pos_1indexed()
+    if check_cursor and not position.cells_equal(snapshot.cursor_pos, cursor) then
+      return false
+    end
+    return snapshot.selection:has_same_positions(preview or cursor_selection(buffer, cursor))
   end
 
   function state.set_history_sync(callback)
@@ -218,7 +229,7 @@ function M.new(opts)
 
   function state.clear_preview(config)
     config = config or {}
-    clear_render()
+    preview.clear()
     local bucket = view_bucket(nil, false)
     if bucket then
       clear_tracking(bucket[current_buffer()])
@@ -234,77 +245,53 @@ function M.new(opts)
     refresh_mode_label()
   end
 
-  function state.refresh_preview()
-    local selection = active_selection()
-    clear_render()
-    if not selection then
+  function state.clear_preview_for_native_insert()
+    if preview.buffer and not updating_preview and not state.insert_mode then
+      state.clear_preview()
+    end
+  end
+
+  function state.clear_displaced_preview()
+    if not preview.buffer or updating_preview or state.extend_mode then
       return
     end
-
-    local buffer = selection.buffer
-    state.preview.buffer = buffer
-    for index, range in ipairs(selection.ranges) do
-      if not range:is_cursor() then
-        local start_row, start_col = position.boundary_to_extmark(buffer, range:from())
-        local end_row, end_col = position.boundary_to_extmark(buffer, range:to())
-        vim.api.nvim_buf_set_extmark(buffer, state.preview.selection_namespace, start_row, start_col, {
-          end_row = end_row,
-          end_col = end_col,
-          hl_group = "Visual",
-        })
-      end
-
-      if index ~= selection.primary_index then
-        local cursor_pos = range:cursor()
-        if cursor_pos[1] > position.line_count(buffer) then
-          local row = position.line_count(buffer)
-          cursor_pos = { row, position.cursor_max_column(buffer, row) }
-        end
-        local cursor_cell = cursor_preview_cell(buffer, cursor_pos)
-        vim.api.nvim_buf_set_extmark(
-          buffer,
-          state.preview.cursor_namespace,
-          cursor_pos[1] - 1,
-          cursor_cell.extmark_col,
-          vim.tbl_extend("force", {
-            strict = false,
-            hl_group = cursor_cell.end_col and "Cursor" or nil,
-            end_col = cursor_cell.end_col,
-            virt_text = { { cursor_cell.text, "Cursor" } },
-            virt_text_pos = "overlay",
-            hl_mode = "combine",
-            priority = 5000,
-            right_gravity = false,
-          }, cursor_cell.win_col and { virt_text_win_col = cursor_cell.win_col } or {})
-        )
-      end
+    local selection = active_selection()
+    local expected = selection and M.buffer_cursor_pos(selection.buffer, selection:primary():cursor())
+    if not expected or not vim.deep_equal(vim.api.nvim_win_get_cursor(0), expected) then
+      state.clear_preview()
     end
+  end
+
+  function state.refresh_preview()
+    local saved = view_selection()
+    preview.render(resolve_selection(saved), false, saved and saved.tracker)
   end
 
   function state.activate_view(win)
     win = win or current_window()
     if win == current_window() then
-      local selection = active_selection()
+      local saved = view_selection()
+      local selection = resolve_selection(saved)
       if selection then
         M.move_cursor_to_pos(selection:primary():cursor())
       end
-      state.refresh_preview()
+      preview.render(selection, false, saved and saved.tracker)
     end
   end
 
-  function state.deactivate_view()
-    clear_render()
-  end
+  state.deactivate_view = preview.clear
 
-  function state.clone_view(source_win, target_win)
+  function state.clone_view(source_win, target_win, restored_buffer)
     local source = view_bucket(source_win, false)
     if not source then
       return
     end
-    for _, saved in pairs(source) do
-      local selection = resolve_selection(saved)
-      if selection then
-        store_selection(target_win, selection)
+    for buffer, saved in pairs(source) do
+      if buffer ~= restored_buffer then
+        local selection = resolve_selection(saved)
+        if selection then
+          store_selection(target_win, selection)
+        end
       end
     end
   end
@@ -316,7 +303,7 @@ function M.new(opts)
     end
     state.view_selections[win] = nil
     if win == current_window() then
-      clear_render()
+      preview.clear()
     end
   end
 
@@ -328,9 +315,20 @@ function M.new(opts)
         bucket[buffer] = nil
       end
     end
-    if state.preview.buffer == buffer then
-      clear_render()
+    if preview.buffer == buffer then
+      preview.clear()
     end
+  end
+
+  local function finish_preview_update(sync_history)
+    if sync_history ~= false and state.sync_history_state then
+      state.sync_history_state(active_selection())
+    end
+
+    vim.schedule(function()
+      updating_preview = false
+    end)
+    return true
   end
 
   function state.set_preview_selection(selection, config)
@@ -339,24 +337,66 @@ function M.new(opts)
       return false
     end
 
-    clear_render()
-    state.preview.updating = true
-    store_selection(current_window(), selection)
-
-    local primary = selection:primary()
+    updating_preview = true
+    local saved = store_selection(current_window(), selection)
     if config.keep_cursor ~= true then
-      M.move_cursor_to_pos(primary:cursor())
+      M.move_cursor_to_pos(selection:primary():cursor())
     end
-    state.refresh_preview()
+    preview.render(selection, config.native_cursors, saved.tracker)
+    return finish_preview_update(config.sync_history)
+  end
 
-    if config.sync_history ~= false and state.sync_history_state then
-      state.sync_history_state()
+  function state.change_preview_primary(transform)
+    local saved = view_selection()
+    local selection = resolve_selection(saved)
+    if not selection or selection:len() <= 1 then
+      return false
+    end
+    local previous = selection.primary_index
+    local index = transform(previous, selection:len())
+    if index == previous then
+      return false
+    end
+    assert(selection.ranges[index], "primary index must identify an active range")
+    selection.primary_index = index
+    -- After an edit the resolved ranges can have a different order or count
+    -- from the tracker. Install a fresh tracker before using the new index.
+    if saved.changedtick ~= saved.resolved_tick or saved.endofline ~= saved.resolved_endofline
+      or #saved.tracker.marks ~= selection:len()
+    then
+      return state.set_preview_selection(selection)
     end
 
-    vim.schedule(function()
-      state.preview.updating = false
-    end)
-    return true
+    updating_preview = true
+    saved.tracker.primary_index = index
+    M.move_cursor_to_pos(selection:primary():cursor())
+    preview.change_primary(selection, previous, saved.tracker)
+    return finish_preview_update(true)
+  end
+
+  function state.restore_snapshot(snapshot)
+    if not snapshot then
+      return
+    end
+
+    state.clear_preview({ keep_insert_mode = true })
+    local buffer = snapshot.buffer
+    if buffer and buffer ~= current_buffer() and vim.api.nvim_buf_is_valid(buffer) then
+      vim.api.nvim_win_set_buf(0, buffer)
+    end
+
+    -- BufEnter resets the mode while switching buffers.
+    if snapshot.extend_mode then
+      state.enter_extend_mode()
+    end
+    if snapshot.had_preview or snapshot.extend_mode or snapshot.selection:len() > 1 then
+      state.set_preview_selection(snapshot.selection:copy(), { sync_history = false })
+      if not snapshot.extend_mode then
+        state.exit_extend_mode()
+      end
+    else
+      M.move_cursor_to_pos(snapshot.cursor_pos)
+    end
   end
 
   return state

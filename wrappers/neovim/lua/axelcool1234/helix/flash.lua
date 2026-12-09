@@ -1,7 +1,11 @@
 local M = {}
+local position = require("axelcool1234.helix.position")
 local range_module = require("axelcool1234.helix.range")
+local selection_module = require("axelcool1234.helix.selection")
+local state_module = require("axelcool1234.helix.state")
 
 local label_alphabet = "asdfjklghqwertyuiopzxcvbnmASDFJKLGHQWERTYUIOPZXCVBNM"
+local word_labels = vim.split(label_alphabet, "")
 local treesitter_label_alphabet = label_alphabet:gsub("n", ""):gsub("p", "")
 
 local function setup_highlights()
@@ -40,7 +44,7 @@ local function key_code(char)
 end
 
 local function is_printable_char(char)
-  return type(char) == "string" and vim.fn.strchars(char) == 1 and key_code(char) == char
+  return type(char) == "string" and vim.fn.strchars(char) == 1 and vim.fn.strtrans(char) == char
 end
 
 local function smart_case_fold(text, pattern)
@@ -52,19 +56,15 @@ end
 
 function M.new(opts)
   local flash = {}
-  local position = assert(opts.position, "position helper is required")
+  local state = opts.state
   local getcharstr = assert(opts.getcharstr, "getcharstr helper is required")
   local namespace = vim.api.nvim_create_namespace("axelcool1234-helix-flash")
 
   setup_highlights()
 
   local function clear(buffers)
-    if type(buffers) == "number" then
-      buffers = { buffers }
-    end
-
-    for _, buffer in ipairs(buffers or vim.api.nvim_list_bufs()) do
-      if buffer and vim.api.nvim_buf_is_valid(buffer) then
+    for _, buffer in ipairs(buffers) do
+      if vim.api.nvim_buf_is_valid(buffer) then
         vim.api.nvim_buf_clear_namespace(buffer, namespace, 0, -1)
       end
     end
@@ -91,62 +91,56 @@ function M.new(opts)
     return compiled
   end
 
-  local function window_match_info(wins, current_win)
-    local info = {}
-    for index, win in ipairs(wins) do
-      info[win] = {
-        rank = win == current_win and 0 or index,
-        is_current = win == current_win,
-      }
-    end
-    return info
-  end
-
   local function collect_visible_matches(wins, current_win, origin, pattern)
     local compiled = compile_exact_pattern(pattern)
     if not compiled then
       return {}
     end
 
-    local win_info = window_match_info(wins, current_win)
     local matches = {}
 
-    for _, win in ipairs(wins) do
+    for index, win in ipairs(wins) do
       local info = visible_window_info(win)
       if info then
         local buffer = vim.api.nvim_win_get_buf(win)
+        local first_row = math.max(1, info.topline)
         local max_row = math.min(info.botline, vim.api.nvim_buf_line_count(buffer))
         local width = math.max(vim.api.nvim_win_get_width(win), 1)
+        local rank = win == current_win and 0 or index
 
-        for row = info.topline, max_row do
-          local line = position.line_text(buffer, row)
-          local byteidx = 0
-
-          while true do
-            local match = vim.fn.matchstrpos(line, compiled, byteidx)
-            local text = match[1]
-            local start_byte = match[2]
-            local end_byte = match[3]
-            if start_byte < 0 then
-              break
+        if first_row <= max_row then
+          local lines = vim.api.nvim_buf_get_lines(buffer, first_row - 1, max_row, false)
+          local hits = vim.fn.matchbufline(buffer, compiled, first_row, max_row)
+          local row, line, scan
+          for hit_index, hit in ipairs(hits) do
+            if hit.lnum ~= row then
+              row = hit.lnum
+              line = lines[row - first_row + 1]
+              -- Dense matches on a long row can share a single Unicode scan.
+              local eighth_hit = hits[hit_index + 7]
+              scan = #line >= 128 and eighth_hit and eighth_hit.lnum == row
+                and position.scan_graphemes_by_byte(line) or nil
             end
-
-            local char_col = position.grapheme_col_from_byte_col0(line, start_byte)
-            local target_pos = { row, char_col }
-            if win ~= current_win or not same_pos(target_pos, origin) then
+            local col = scan and scan(hit.byteidx) or position.grapheme_col_from_byte_col0(line, hit.byteidx)
+            local target = { row, col }
+            if rank ~= 0 or not same_pos(target, origin) then
+              local end_byte = hit.byteidx + #hit.text
+              local next_char
+              if scan then
+                local _, grapheme = scan(end_byte)
+                next_char = grapheme
+              else
+                next_char = position.grapheme_at(line, position.grapheme_col_from_byte_col0(line, end_byte))
+              end
               matches[#matches + 1] = {
                 win = win,
                 buffer = buffer,
-                pos = target_pos,
-                text = text,
-                next_char = position.grapheme_at(line, position.grapheme_col_from_byte_col0(line, end_byte)),
-                distance = math.abs(row - origin[1]) * width + math.abs(char_col - origin[2]),
-                win_rank = win_info[win].rank,
-                current_window = win_info[win].is_current,
+                pos = target,
+                next_char = next_char,
+                distance = math.abs(row - origin[1]) * width + math.abs(col - origin[2]),
+                win_rank = rank,
               }
             end
-
-            byteidx = math.max(end_byte, start_byte + 1)
           end
         end
       end
@@ -180,11 +174,10 @@ function M.new(opts)
   end
 
   local function assign_labels(matches, pattern, used_labels)
-    local labels = vim.split(label_alphabet, "")
     local disallowed = next_chars_for_matches(matches, pattern)
     local available = {}
 
-    for _, label in ipairs(labels) do
+    for _, label in ipairs(word_labels) do
       if not disallowed[smart_case_fold(label, pattern)] then
         available[#available + 1] = label
       end
@@ -196,8 +189,7 @@ function M.new(opts)
     end
 
     local labeled = {}
-    for _, candidate in ipairs(matches) do
-      local match = vim.deepcopy(candidate)
+    for _, match in ipairs(matches) do
       local preserved = used_labels[pos_id(match.pos, match.win)]
       if preserved and available_lookup[preserved] then
         match.label = preserved
@@ -214,14 +206,13 @@ function M.new(opts)
       assigned[pos_id(match.pos, match.win)] = true
     end
 
-    for _, candidate in ipairs(matches) do
+    for _, match in ipairs(matches) do
       if #available == 0 then
         break
       end
 
-      local id = pos_id(candidate.pos, candidate.win)
+      local id = pos_id(match.pos, match.win)
       if not assigned[id] then
-        local match = vim.deepcopy(candidate)
         match.label = available[1]
         labeled[#labeled + 1] = match
         table.remove(available, 1)
@@ -535,10 +526,9 @@ function M.new(opts)
     return 1
   end
 
-  function flash.pick_visible_word_target(origin, opts)
-    opts = opts or {}
+  local function pick_visible_word_target(origin, multi_window)
     local win = vim.api.nvim_get_current_win()
-    local wins = target_windows(opts.multi_window == true)
+    local wins = target_windows(multi_window)
     local pattern = ""
     local matches = {}
     local used_labels = {}
@@ -585,7 +575,7 @@ function M.new(opts)
     return result
   end
 
-  function flash.pick_treesitter_target(origin, current_entry)
+  local function pick_treesitter_target(origin, current_entry)
     local win = vim.api.nvim_get_current_win()
     local wins = { win }
     local matches = collect_treesitter_matches(win, origin)
@@ -649,9 +639,70 @@ function M.new(opts)
     return result
   end
 
-  function flash.clear()
-    clear(vim.api.nvim_get_current_buf())
-    vim.cmd.redraw()
+  local function prepare_selection()
+    local snapshot = state.capture_snapshot()
+    if snapshot.extend_mode then
+      state.set_preview_selection(snapshot.selection:into_single(), { sync_history = false })
+    else
+      state.clear_preview({ keep_insert_mode = true })
+      state_module.move_cursor_to_pos(snapshot.selection:primary():cursor())
+    end
+    return snapshot
+  end
+
+  local function switch_window(win)
+    if win ~= vim.api.nvim_get_current_win() then
+      vim.api.nvim_set_current_win(win)
+    end
+  end
+
+  local function select_span(buffer, first, last)
+    local span = range_module.from_span_cells(buffer, first, last)
+    state.set_preview_selection(selection_module.single(buffer, span), { sync_history = false })
+  end
+
+  function flash.jump()
+    local snapshot = prepare_selection()
+    local primary = snapshot.selection:primary()
+    local target = pick_visible_word_target(primary:cursor(), not snapshot.extend_mode)
+    if not target then
+      state.restore_snapshot(snapshot)
+      return
+    end
+
+    if snapshot.extend_mode then
+      if target.buffer ~= snapshot.buffer then
+        vim.notify("flash jump across buffers is not supported in select mode", vim.log.levels.WARN)
+        state.restore_snapshot(snapshot)
+        return
+      end
+      switch_window(target.win)
+      state.enter_extend_mode()
+      select_span(target.buffer, primary:anchor_cell(), target.pos)
+      return
+    end
+
+    switch_window(target.win)
+    state.clear_preview({ keep_insert_mode = true })
+    state_module.move_cursor_to_pos(target.pos)
+  end
+
+  function flash.select_syntax()
+    local snapshot = prepare_selection()
+    local primary = snapshot.selection:primary()
+    local target = pick_treesitter_target(primary:cursor(), primary)
+    if not target then
+      state.restore_snapshot(snapshot)
+      return
+    end
+
+    switch_window(target.win)
+    select_span(target.buffer, target.start_pos, target.end_pos)
+    if snapshot.extend_mode then
+      state.enter_extend_mode()
+    else
+      state.exit_extend_mode()
+    end
   end
 
   return flash

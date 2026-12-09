@@ -1,4 +1,4 @@
-require("octo").setup({
+require("axelcool1234.octo").setup({
   picker = "telescope",
   enable_builtin = true,
   mappings_disable_default = true,

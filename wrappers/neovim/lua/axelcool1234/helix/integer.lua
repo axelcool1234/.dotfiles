@@ -113,7 +113,8 @@ local function restore_separators(original, replacement, radix, indexes)
     local spacing = #indexes >= 2 and (indexes[#indexes] - indexes[#indexes - 1] - 1) or indexes[1]
     local prefix_length = radix == 10 and 0 or 2
     local first = replacement:find("_", 1, true)
-    if first then
+    -- Adjacent separators leave no digits between them to repeat.
+    if first and spacing > 0 then
       local insert_at = first - 1
       while insert_at - prefix_length > spacing do
         insert_at = insert_at - spacing
@@ -124,7 +125,23 @@ local function restore_separators(original, replacement, radix, indexes)
   return replacement
 end
 
+local function format_decimal(word, is_negative, digits, separator_count)
+  if word:sub(1, 1) == "0" or word:sub(1, 2) == "-0" then
+    local original_negative = word:sub(1, 1) == "-" and word:find("[1-9]") ~= nil
+    local width = #word - separator_count
+      + (is_negative and 1 or 0) - (original_negative and 1 or 0)
+    return pad_signed_decimal(is_negative, digits, width)
+  end
+  return (is_negative and "-" or "") .. digits
+end
+
 function M.increment(text, amount)
+  -- Two integers below 10^15 have a sum that LuaJIT can represent exactly.
+  if #text <= 15 and math.abs(amount) < 1e15 and text:match("^[+%-]?[0-9]+$") then
+    local result = tonumber(text, 10) + amount
+    return format_decimal(text, result < 0, ("%.0f"):format(math.abs(result)), 0)
+  end
+
   if text == "" or text:sub(1, 1) == "_" or text:sub(-1) == "_" then
     return nil
   end
@@ -139,31 +156,29 @@ function M.increment(text, amount)
   local replacement
   if radix == 10 then
     local negative = word:sub(1, 1) == "-"
-    local digits = negative and word:sub(2) or word
+    local digits = (negative or word:sub(1, 1) == "+") and word:sub(2) or word
     if not valid_digits(digits, radix) then
       return nil
     end
-    local amount_digits = tostring(math.abs(amount))
-    local result_negative, result_digits
-    if negative then
-      if amount >= 0 then
-        local cmp = compare_unsigned(digits, amount_digits)
-        result_negative = cmp > 0
-        result_digits = cmp > 0 and sub_unsigned(digits, amount_digits, radix) or (cmp == 0 and "0" or sub_unsigned(amount_digits, digits, radix))
-      else
-        result_negative, result_digits = true, add_unsigned(digits, amount_digits, radix)
-      end
-    elseif amount >= 0 then
-      result_negative, result_digits = false, add_unsigned(digits, amount_digits, radix)
+    digits = trim_leading_zeros(digits)
+    local amount_digits = ("%.0f"):format(math.abs(amount))
+    local result_negative, result_digits = negative, nil
+    if negative == (amount < 0) then
+      result_digits = add_unsigned(digits, amount_digits, radix)
     else
       local cmp = compare_unsigned(digits, amount_digits)
-      result_negative = cmp < 0
-      result_digits = cmp > 0 and sub_unsigned(digits, amount_digits, radix) or (cmp == 0 and "0" or sub_unsigned(amount_digits, digits, radix))
+      if cmp > 0 then
+        result_digits = sub_unsigned(digits, amount_digits, radix)
+      elseif cmp < 0 then
+        result_negative = not negative
+        result_digits = sub_unsigned(amount_digits, digits, radix)
+      else
+        result_negative, result_digits = false, "0"
+      end
     end
-    local width = #word - #indexes + (negative and not result_negative and -1 or 0) + (not negative and result_negative and 1 or 0)
-    replacement = (word:sub(1, 1) == "0" or word:sub(1, 2) == "-0") and pad_signed_decimal(result_negative, result_digits, width) or ((result_negative and "-" or "") .. result_digits)
+    replacement = format_decimal(word, result_negative, result_digits, #indexes)
   else
-    local digits = word:sub(3)
+    local digits = word:sub(word:sub(3, 3) == "+" and 4 or 3)
     if not valid_digits(digits, radix) then
       return nil
     end
@@ -189,6 +204,43 @@ function M.increment(text, amount)
     replacement = word:sub(1, 2) .. result_digits
   end
   return restore_separators(text, replacement, radix, indexes)
+end
+
+function M.new(state, history, registers)
+  local transaction = require("axelcool1234.helix.transaction")
+
+  local function apply(sign)
+    local register = registers.take_selected()
+    local amount = sign * vim.v.count1
+    local increase_by = register == "#" and sign or 0
+    local selection = state.current_selection()
+    local matched = false
+    local edit = transaction.transform_selection(selection, function(text, index)
+      local replacement = M.increment(text, amount + (index - 1) * increase_by)
+      matched = matched or replacement ~= nil
+      return replacement
+    end)
+    if not edit then
+      if matched then
+        local forward = selection:forward()
+        if forward ~= selection then
+          state.set_preview_selection(forward)
+        end
+        state.exit_extend_mode()
+      end
+      return
+    end
+
+    local scope = history.undo_scope(selection)
+    state.set_preview_selection(edit:apply().selection:forward(), { sync_history = false })
+    state.exit_extend_mode()
+    scope.commit_now()
+  end
+
+  return {
+    increment = function() apply(1) end,
+    decrement = function() apply(-1) end,
+  }
 end
 
 return M

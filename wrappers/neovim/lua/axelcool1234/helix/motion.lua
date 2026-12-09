@@ -2,7 +2,9 @@ local state_module = require("axelcool1234.helix.state")
 local position = require("axelcool1234.helix.position")
 local range_module = require("axelcool1234.helix.range")
 local selection_module = require("axelcool1234.helix.selection")
+local vertical_selection = require("axelcool1234.helix.vertical_selection")
 local word = require("axelcool1234.helix.word")
+local find_char = require("axelcool1234.helix.find_char")
 
 local M = {}
 
@@ -27,162 +29,6 @@ local function run_normal_motion(keys, count)
 end
 
 local pos_equal = position.cells_equal
-
-local function normalize_find_char(char)
-  if char == "\r" then
-    return "\n"
-  end
-
-  return char
-end
-
-local function grapheme_at_pos(buffer, pos)
-  local line = buffer_line(buffer, pos[1])
-  local grapheme = position.grapheme_at(line, pos[2])
-  if not grapheme and position.is_newline_pos(buffer, pos) then
-    return "\n"
-  end
-  return grapheme
-end
-
-local function step_pos(buffer, pos, forward)
-  if forward then
-    return position.next_pos(buffer, pos)
-  end
-
-  return position.prev_pos(buffer, pos)
-end
-
-local function stepped_pos(buffer, start_pos, forward, count)
-  local pos = { start_pos[1], start_pos[2] }
-
-  for _ = 1, count do
-    local next_pos = step_pos(buffer, pos, forward)
-    if pos_equal(next_pos, pos) then
-      break
-    end
-
-    pos = next_pos
-  end
-
-  return pos
-end
-
-local function find_char_target(buffer, start_pos, char, opts)
-  local target_char = normalize_find_char(char)
-  local pos = { start_pos[1], start_pos[2] }
-  local remaining = opts.count or 1
-
-  while remaining > 0 do
-    local found = false
-
-    while true do
-      local next_pos = step_pos(buffer, pos, opts.forward)
-      if pos_equal(next_pos, pos) then
-        return nil
-      end
-
-      pos = next_pos
-      if grapheme_at_pos(buffer, pos) == target_char then
-        if opts.till then
-          local till_target = step_pos(buffer, pos, not opts.forward)
-          if pos_equal(till_target, start_pos) then
-            goto continue_find
-          end
-        end
-
-        found = true
-        break
-      end
-
-      ::continue_find::
-    end
-
-    if not found then
-      return nil
-    end
-
-    remaining = remaining - 1
-  end
-
-  if opts.till then
-    return step_pos(buffer, pos, not opts.forward)
-  end
-
-  return pos
-end
-
-local function is_backward_word_motion(target)
-  return target == "prev_word_start" or target == "prev_long_word_start"
-end
-
-local function word_motion_bounds(buffer, target, count, start_pos)
-  local backward = is_backward_word_motion(target)
-  local next_start = target == "next_word_start" or target == "next_long_word_start"
-  local long = target:find("_long_", 1, true) ~= nil
-  local step = backward and position.prev_pos or position.next_pos
-
-  local function type_at(pos)
-    local category = word.category(grapheme_at_pos(buffer, pos))
-    if long and category == "punctuation" then
-      return "word"
-    end
-    return category
-  end
-
-  local function next_character(pos)
-    local next_pos = step(buffer, pos)
-    if not pos_equal(next_pos, pos) then
-      return next_pos, type_at(next_pos)
-    end
-  end
-
-  local function reached_boundary(current_type, next_type)
-    if current_type == next_type then
-      return false
-    end
-    if next_type == "newline" then
-      return true
-    end
-    if next_start then
-      return next_type ~= "space"
-    end
-    return current_type ~= "space"
-  end
-
-  local current = start_pos
-  local current_type = type_at(current)
-  local anchor
-  for _ = 1, count do
-    local next_pos, next_type = next_character(current)
-    if not next_type then
-      break
-    end
-
-    anchor = current
-    -- Skip line breaks directly adjacent to the starting cursor.
-    while next_type == "newline" do
-      current, current_type = next_pos, next_type
-      next_pos, next_type = next_character(current)
-    end
-    if not next_type then
-      local edge = next_pos or current
-      return edge, edge
-    end
-
-    -- A block cursor already at a boundary starts the selection on the next cell.
-    if not current_type or current_type == "newline" or reached_boundary(current_type, next_type) then
-      anchor = next_pos
-    end
-
-    repeat
-      current, current_type = next_pos, next_type
-      next_pos, next_type = next_character(current)
-    until not next_type or reached_boundary(current_type, next_type)
-  end
-
-  return anchor, current
-end
 
 function M.new(opts)
   local state = opts.state
@@ -290,33 +136,33 @@ function M.new(opts)
     return nil
   end
 
-  local function apply_row_jump(target_row)
-    local buffer = vim.api.nvim_get_current_buf()
-    local source_selection = state.current_selection()
-    local source_entries = source_selection.ranges
-    local entries = {}
-
-    for _, source_entry in ipairs(source_entries) do
-      local target = { target_row, 1 }
-
-      if state.extend_mode_active() then
-        local anchor = source_entry:anchor_cell()
-        table.insert(entries, span_from_cells(anchor, target))
-      else
-        table.insert(entries, cursor_cell(target))
-      end
-    end
-
+  local function move_to_column(column, target_row, goal_display_col)
+    local source = state.preview_selection()
+    local extend = state.extend_mode_active()
     -- A one-range preview retained after insert remains the source of truth.
-    if #source_entries > 1 or state.extend_mode_active() or state.preview_active() then
-      publish_ranges(source_selection, entries)
-      if not state.extend_mode_active() then
-        state.exit_extend_mode()
+    if not extend and not source then
+      local row = target_row or vim.api.nvim_win_get_cursor(0)[1]
+      if column == 1 then
+        vim.api.nvim_win_set_cursor(0, { row, 0 })
+      else
+        state_module.move_cursor_to_pos({ row, column })
       end
       return
     end
 
-    state_module.move_cursor_to_pos(entries[1]:cursor())
+    source = source or state.current_selection()
+    local ranges = {}
+    for index, entry in ipairs(source.ranges) do
+      local target = { target_row or entry:cursor()[1], column }
+      local moved = extend and range_module.from_span_cells(source.buffer, entry:anchor_cell(), target)
+        or range_module.cursor_cell(source.buffer, target)
+      moved.goal_display_col = goal_display_col
+      ranges[index] = moved
+    end
+    publish_ranges(source, ranges)
+    if not extend then
+      state.exit_extend_mode()
+    end
   end
 
   local function scroll_view_delta(direction, amount)
@@ -332,41 +178,23 @@ function M.new(opts)
   end
 
   local function scroll_cursor(direction, amount)
-    local buffer = vim.api.nvim_get_current_buf()
     local source_selection = state.current_selection()
-    local source_entries = source_selection.ranges
+    local extend = state.extend_mode_active()
     local delta, initial_view = scroll_view_delta(direction, amount)
-    local last_row = vim.api.nvim_buf_line_count(buffer)
-    local entries = {}
-
-    for _, source_entry in ipairs(source_entries) do
-      local preferred_col = source_entry.goal_display_col or position.display_col(buffer, source_entry:cursor())
-      local target_row = math.max(1, math.min(source_entry:cursor()[1] + (direction * amount), last_row))
-      local target_col = position.grapheme_col_at_display_col(buffer, target_row, preferred_col)
-      local target = { target_row, target_col }
-
-      if state.extend_mode_active() then
-        local anchor = source_entry:anchor_cell()
-        table.insert(entries, span_from_cells(anchor, target))
-      else
-        table.insert(entries, cursor_cell(target))
-      end
-      entries[#entries].goal_display_col = preferred_col
-    end
+    local entries = vertical_selection.move(source_selection, direction * amount, extend)
 
     local final_view = vim.deepcopy(initial_view)
     final_view.topline = initial_view.topline + delta
     local primary = entries[source_selection.primary_index]
-    final_view.lnum = primary:cursor()[1]
-    final_view.col = position.byte_col0_from_grapheme_col(position.line_text(buffer, primary:cursor()[1]), primary:cursor()[2])
+    final_view.lnum, final_view.col = unpack(state_module.buffer_cursor_pos(source_selection.buffer, primary:cursor()))
     if final_view.curswant ~= nil then
       final_view.curswant = math.max(primary.goal_display_col - 1, 0)
     end
 
-    if #source_entries > 1 or state.extend_mode_active() then
+    if source_selection:len() > 1 or extend then
       publish_ranges(source_selection, entries)
       vim.fn.winrestview(final_view)
-      if not state.extend_mode_active() then
+      if not extend then
         state.exit_extend_mode()
       end
       return
@@ -391,27 +219,38 @@ function M.new(opts)
   end
 
   function motion.goto_last_line()
-    local last_row = vim.api.nvim_buf_line_count(vim.api.nvim_get_current_buf())
-    apply_row_jump(last_row)
+    move_to_column(1, vim.api.nvim_buf_line_count(0))
   end
 
   function motion.goto_line()
-    local buffer = vim.api.nvim_get_current_buf()
-    local last_row = vim.api.nvim_buf_line_count(buffer)
+    local last_row = vim.api.nvim_buf_line_count(0)
     local target_row = vim.v.count > 0 and math.min(vim.v.count, last_row) or last_row
-    apply_row_jump(target_row)
+    move_to_column(1, target_row)
+  end
+
+  function motion.goto_file_start()
+    move_to_column(1, math.min(vim.v.count1, vim.api.nvim_buf_line_count(0)), 1)
+  end
+
+  function motion.goto_line_start()
+    move_to_column(1, nil, 1)
+  end
+
+  function motion.goto_column()
+    -- Helix counts graphemes, including the newline cell at a short line's end.
+    move_to_column(vim.v.count1)
   end
 
   function motion.apply_word(target, count_override)
     local buffer = vim.api.nvim_get_current_buf()
     local count = count_override or vim.v.count1
     local extend = state.extend_mode_active()
-    local backward = is_backward_word_motion(target)
+    local bounds, backward = word.motion(buffer, target, count)
     local selection = state.current_selection():transform(function(source)
       if backward and source.head.row == 1 and source.head.col == 0 then
         return source
       end
-      local anchor, cursor = word_motion_bounds(buffer, target, count, source:cursor())
+      local anchor, cursor = bounds(source:cursor())
       if not anchor then
         if backward and not extend then
           local start = source:cursor()
@@ -433,17 +272,17 @@ function M.new(opts)
 
   function motion.find_char(kind, char, count_override)
     local buffer = vim.api.nvim_get_current_buf()
+    local find = find_char.motion(buffer, kind, char, count_override or vim.v.count1)
+    if not find then
+      return
+    end
+
     local extend = state.extend_mode_active()
     local matched_any = false
-    local opts = {
-      count = count_override or vim.v.count1,
-      forward = kind == "f" or kind == "t",
-      till = kind == "t" or kind == "T",
-    }
 
     local selection = state.current_selection():transform(function(source)
       local cursor = source:cursor()
-      local target = find_char_target(buffer, cursor, char, opts)
+      local target = find(cursor)
       if not target then
         return source
       end
@@ -463,6 +302,54 @@ function M.new(opts)
   end
 
   function motion.normal(keys)
+    if keys == "h" or keys == "l" then
+      local direction = keys == "l" and 1 or -1
+      return function()
+        local offset = direction * vim.v.count1
+        local buffer = vim.api.nvim_get_current_buf()
+        local extend = state.extend_mode_active()
+        if not extend and not state.preview_active() then
+          local target = position.offset_cell(buffer, state_module.current_pos_1indexed(), offset)
+          if target[1] > position.line_count(buffer) then
+            -- The Neovim cursor projects logical EOF onto the last physical row.
+            state.set_preview_selection(selection_module.single(buffer, cursor_cell(target)))
+          else
+            state_module.move_cursor_to_pos(target)
+          end
+          return
+        end
+
+        local source = state.current_selection()
+        local entries = {}
+        for index, entry in ipairs(source.ranges) do
+          local target = position.offset_cell(buffer, entry:cursor(), offset)
+          entries[index] = extend and span_from_cells(entry:anchor_cell(), target) or cursor_cell(target)
+        end
+        publish_ranges(source, entries)
+        if not extend then
+          state.exit_extend_mode()
+        end
+      end
+    end
+
+    if keys == "j" or keys == "k" then
+      local direction = keys == "j" and 1 or -1
+      return function()
+        local count = vim.v.count1
+        local extend = state.extend_mode_active()
+        if not extend and not state.preview_active() then
+          run_normal_motion(keys, count)
+          return
+        end
+
+        local source = state.current_selection()
+        publish_ranges(source, vertical_selection.move(source, direction * count, extend))
+        if not extend then
+          state.exit_extend_mode()
+        end
+      end
+    end
+
     return function()
       local count = vim.v.count1
       local buffer = vim.api.nvim_get_current_buf()
@@ -485,67 +372,6 @@ function M.new(opts)
           state.set_preview_selection(selection)
         end
         return
-      end
-
-      if keys == "h" or keys == "l" then
-        local entries = {}
-        local forward = keys == "l"
-
-        for _, source_entry in ipairs(source_entries) do
-          local target = stepped_pos(buffer, source_entry:cursor(), forward, count)
-
-          if state.extend_mode_active() then
-            local anchor = source_entry:anchor_cell()
-            table.insert(entries, span_from_cells(anchor, target))
-          else
-            table.insert(entries, cursor_cell(target))
-          end
-        end
-
-        if #source_entries > 1 or state.extend_mode_active() or state.preview_active() then
-          publish_ranges(source_selection, entries)
-          if not state.extend_mode_active() then
-            state.exit_extend_mode()
-          end
-          return
-        end
-
-        state_module.move_cursor_to_pos(entries[1]:cursor())
-        return
-      end
-
-      if keys == "j" or keys == "k" then
-        if #source_entries == 1 and not state.preview_active() and not state.extend_mode_active() then
-          run_normal_motion(keys, count)
-          return
-        end
-
-        local delta = keys == "j" and 1 or -1
-        local last_row = vim.api.nvim_buf_line_count(buffer)
-        local entries = {}
-
-        for _, source_entry in ipairs(source_entries) do
-          local preferred_col = source_entry.goal_display_col or position.display_col(buffer, source_entry:cursor())
-          local target_row = math.max(1, math.min(source_entry:cursor()[1] + (delta * count), last_row))
-          local target_col = position.grapheme_col_at_display_col(buffer, target_row, preferred_col)
-          local target = { target_row, target_col }
-
-          if state.extend_mode_active() then
-            local anchor = source_entry:anchor_cell()
-            table.insert(entries, span_from_cells(anchor, target))
-          else
-            table.insert(entries, cursor_cell(target))
-          end
-          entries[#entries].goal_display_col = preferred_col
-        end
-
-        if #source_entries > 1 or state.extend_mode_active() or state.preview_active() then
-          publish_ranges(source_selection, entries)
-          if not state.extend_mode_active() then
-            state.exit_extend_mode()
-          end
-          return
-        end
       end
 
       local function collect_entries(anchor_from_preview)

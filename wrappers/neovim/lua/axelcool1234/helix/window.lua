@@ -1,9 +1,14 @@
 local M = {}
 
-function M.new()
+function M.new(state, jumplist, navigation)
   local focus_state = nil
 
   local window = {}
+
+  local function split(direction)
+    local command = direction == "vertical" and vim.cmd.vsplit or vim.cmd.split
+    command({ mods = { split = "botright" } })
+  end
 
   local function current_tab_windows()
     local wins = {}
@@ -86,9 +91,22 @@ function M.new()
     vim.api.nvim_set_current_win(target)
   end
 
+  function window.split_current_view(direction)
+    local source = vim.api.nvim_get_current_win()
+    local snapshot = state.capture_snapshot()
+    split(direction)
+    local target = vim.api.nvim_get_current_win()
+
+    jumplist.clone_view(source, target)
+    navigation.clone_view(source, target)
+    snapshot.extend_mode = false
+    state.clone_view(source, target, snapshot.buffer)
+    state.restore_snapshot(snapshot)
+    state.exit_extend_mode()
+  end
+
   function window.new_scratch_split(direction)
-    local split_command = direction == "vertical" and "botright vsplit" or "botright split"
-    vim.cmd(split_command)
+    split(direction)
     vim.cmd.enew()
 
     local current_buffer = vim.api.nvim_get_current_buf()

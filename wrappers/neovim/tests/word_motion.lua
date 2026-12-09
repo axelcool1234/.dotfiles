@@ -203,4 +203,17 @@ do
   assert_equal(selection_texts(), { "one two " }, "select-mode counted w should extend through every segment")
 end
 
+do
+  local long = ("é中"):rep(145)
+  reset({ long .. " tail" })
+  helix.apply_word_motion("next_word_end")
+  assert_equal(selection_texts(), { long }, "e should scan a word containing composed graphemes")
+  assert_equal(helix.primary_range():cursor(), { 1, 290 }, "e should end on the final grapheme")
+
+  reset({ long .. " tail" }, 1, #long)
+  helix.apply_word_motion("prev_word_start")
+  assert_equal(selection_texts(), { long .. " " }, "b should scan a composed word in reverse")
+  assert_equal(helix.primary_range():cursor(), { 1, 1 }, "b should end on the first grapheme")
+end
+
 print("word-motion-tests-ok")

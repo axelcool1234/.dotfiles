@@ -1,5 +1,7 @@
 local helix = require("axelcool1234.helix")
 local position = require("axelcool1234.helix.position")
+local regex = require("axelcool1234.helix.regex")
+local selection = require("axelcool1234.helix.selection")
 local state_module = require("axelcool1234.helix.state")
 
 vim.o.virtualedit = "onemore"
@@ -107,11 +109,23 @@ for _, lines in ipairs({ { "()x()" }, { "α(é)中()" }, { "(👍🏽)(🇺🇸
 end
 
 local cases = {
+  { "dot includes NUL", { "a\0é" }, { 1, 1 }, { 1, 3 }, ".", { "a", "\0", "é" } },
+  { "NUL literal", { "a\0b\0c" }, { 1, 2 }, { 1, 4 }, "%x00", { "\0", "\0" } },
+  { "NUL does not count as a newline", { "a\0b" }, { 1, 1 }, { 1, 3 }, "\\n", nil },
+  { "anchor after NUL", { "a\0b" }, { 1, 2 }, { 1, 3 }, "^b", nil },
+  { "end anchor on NUL", { "a\0" }, { 1, 1 }, { 1, 2 }, ".$", { "\0" } },
+  { "bounded greedy match with NUL", { "qa\0bcz" }, { 1, 2 }, { 1, 4 }, ".+", { "a\0b" } },
+  { "NUL and zero-width matches", { "a\0éb" }, { 1, 1 }, { 1, 4 }, "%x00|z*", { "", "\0", "" } },
+  { "NUL and batched zero-width matches", { "a\0éb" }, { 1, 1 }, { 1, 4 }, "a.|z*", { "a\0", "" } },
+  { "keep grapheme width near NUL", { "\0é" }, { 1, 1 }, { 1, 2 }, "e\\Z", { "é" } },
+  { "line-local matches on either side of a newline", { "za\0b", "c\0dz" }, { 1, 2 }, { 2, 3 }, "a.b|c.d", { "a\0b", "c\0d" } },
+  { "line-local zero-width matches in a NUL range", { "x\0", "é" }, { 1, 1 }, { 2, 1 }, "^|$", { "", "", "" } },
   { "full cluster", { "pre é中👍🏽 tail" }, { 1, 5 }, { 1, 7 }, "é|中|👍🏽", { "é", "中", "👍🏽" } },
   { "combining-insensitive match", { "pre éx tail" }, { 1, 5 }, { 1, 6 }, "e\\Z", { "é" } },
   { "adjacent multibyte matches", { "pre ααα tail" }, { 1, 5 }, { 1, 7 }, "α", { "α", "α", "α" } },
   { "dot selects complete graphemes", { "é👨‍👩‍👧‍👦🇺🇸👍🏽" }, { 1, 1 }, { 1, 4 }, ".", { "é", "👨‍👩‍👧‍👦", "🇺🇸", "👍🏽" } },
   { "empty match after consuming match", { "abc" }, { 1, 1 }, { 1, 3 }, "a*", { "a", "" } },
+  { "consuming match after an empty match", { "axxbb" }, { 1, 1 }, { 1, 5 }, "a|bb|z*", { "a", "", "bb" } },
   { "no adjacent empty match", { "ab" }, { 1, 1 }, { 1, 2 }, "a*", { "a" } },
   { "greedy bounded match", { "zaaaaaaz" }, { 1, 3 }, { 1, 5 }, "a+", { "aaa" } },
   { "alternation bounded match", { "zabcdefz" }, { 1, 3 }, { 1, 4 }, "bcde|bc", { "bc" } },
@@ -124,6 +138,7 @@ local cases = {
   { "no invented start anchor", { "prefix abc suffix" }, { 1, 8 }, { 1, 10 }, "^abc", nil },
   { "no invented end anchor", { "prefix abc suffix" }, { 1, 8 }, { 1, 10 }, "abc$", nil },
   { "no invented word boundary", { "foobar" }, { 1, 4 }, { 1, 6 }, "<bar", nil },
+  { "match start override cannot consume before the selection", { "ab ab" }, { 1, 2 }, { 1, 5 }, "a\\zsb", { "b" } },
   { "multiline clipped edges", { "(outside) (α)", "", "(é) (outside)" }, { 1, 11 }, { 3, 3 }, "\\(", { "(", "(" } },
   { "newline match", { "αx", "yβ" }, { 1, 2 }, { 2, 1 }, "\\n", { "\n" } },
   { "match spanning newline", { "pre αx", "yβ tail" }, { 1, 5 }, { 2, 2 }, "x\\ny", { "x\ny" } },
@@ -146,8 +161,8 @@ for _, case in ipairs(cases) do
       helix.select_regex_matches(case[5])
       if case[6] then
         selected(case[6])
-        if case[6][1] == "" then
-          for _, range in ipairs(helix.current_selection().ranges) do
+        for index, range in ipairs(helix.current_selection().ranges) do
+          if case[6][index] == "" then
             assert(range:is_empty(), "zero-width regex matches must remain empty")
           end
         end
@@ -164,6 +179,7 @@ for _, backward in ipairs({ false, true }) do
     { "trailing delimiter", "ab,", ",", { "ab" } },
     { "all delimiter", ",", ",", { "" } },
     { "Unicode delimiter", "α,é,中", ",", { "α", "é", "中" } },
+    { "NUL delimiter", "α\0é\0中", "%x00", { "α", "é", "中" } },
     { "consecutive delimiters", "α,,β", ",", { "α", "", "β" } },
     { "empty delimiter", "αβ", "z*", { "α", "β" } },
     { "anchored empty delimiter", "ab", "^", { "ab" } },
@@ -222,6 +238,43 @@ test("filter can match across a selected newline", function()
   local before = shape()
   filter("α\\nβ", true)
   equal(shape(), before, "multiline filter should retain the matching source range")
+end)
+
+test("filter can match NUL without borrowing context from outside a range", function()
+  reset({ "PREFIX (a\0b) (c\0d) TAIL" })
+  helix.select_regex_matches("\\([^()]*\\)")
+  filter("a%x00b", true)
+  selected({ "(a\0b)" })
+  assert(not regex.filter(helix.current_selection(), "^\\(", true),
+    "the first cell of a clipped selection is not a line start")
+end)
+
+test("filter checks the logical EOF row of a NUL range", function()
+  reset({ "a\0b" })
+  vim.bo.endofline = true
+  helix.select_whole_buffer()
+  local selection = helix.current_selection()
+  assert(regex.filter(selection, "^$", true), "an empty match at the exclusive end counts when filtering")
+  assert(not regex.select(selection, "^$"), "select excludes an empty match at the exclusive end")
+end)
+
+test("buffer matching accepts the current-buffer alias", function()
+  reset({ "a\0b" })
+  local source = selection.single(0, helix.primary_range())
+  equal(regex.select(source, "."):texts(), { "a", "\0", "b" }, "binary matching with buffer zero")
+end)
+
+test("the first-match filter uses the full line context and exclusive end", function()
+  reset({ "foobar tail" }, { 1, 4 }, { 1, 6 }, false)
+  local source = helix.current_selection()
+  for _, pattern in ipairs({ "^bar", "<bar", "bar tail" }) do
+    equal(regex.filter(source, pattern, true), nil, "filter should reject " .. pattern)
+  end
+  equal(regex.filter(source, "bar tail|bar", true):texts(), { "bar" }, "filter should allow backtracking at the selection end")
+
+  reset({ "foobar" }, { 1, 4 }, { 1, 6 }, false)
+  source = helix.current_selection()
+  equal(regex.filter(source, "$", true):texts(), { "bar" }, "a zero-width match at the selection end counts for filters")
 end)
 
 for _, keep in ipairs({ true, false }) do

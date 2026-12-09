@@ -2,11 +2,7 @@ local M = {}
 local kitty_colors = require("axelcool1234.kitty_colors")
 local color_namespace = vim.api.nvim_create_namespace("axelcool1234.jjui")
 
-local state = {
-  origin_tab = nil,
-  tabpage = nil,
-  term_buf = nil,
-}
+local session
 
 local function has_command(command)
   if vim.fn.executable(command) == 1 then
@@ -33,30 +29,22 @@ local function ensure_servername()
   return vim.fn.serverstart(vim.fs.joinpath(vim.fn.stdpath("run"), "jjui.sock"))
 end
 
-local function cleanup_session()
-  local origin_tab = state.origin_tab
-  local tabpage = state.tabpage
-  local term_buf = state.term_buf
+local function cleanup_session(active)
+  if session ~= active then
+    return
+  end
+  session = nil
 
-  state.origin_tab = nil
-  state.tabpage = nil
-  state.term_buf = nil
-
-  if valid_tab(origin_tab) then
-    vim.api.nvim_set_current_tabpage(origin_tab)
+  if valid_tab(active.tabpage) then
+    pcall(vim.cmd.tabclose, { args = { tostring(vim.api.nvim_tabpage_get_number(active.tabpage)) }, bang = true })
   end
 
-  if valid_tab(tabpage) then
-    vim.api.nvim_set_current_tabpage(tabpage)
-    vim.cmd("silent! tabclose!")
+  if valid_buf(active.term_buf) then
+    vim.api.nvim_buf_delete(active.term_buf, { force = true })
   end
 
-  if valid_buf(term_buf) then
-    vim.api.nvim_buf_delete(term_buf, { force = true })
-  end
-
-  if valid_tab(origin_tab) then
-    vim.api.nvim_set_current_tabpage(origin_tab)
+  if valid_tab(active.origin_tab) then
+    vim.api.nvim_set_current_tabpage(active.origin_tab)
   end
 end
 
@@ -67,7 +55,8 @@ function M.open_target(path, line)
   end
 
   vim.schedule(function()
-    local origin_tab = state.origin_tab
+    local active = session
+    local origin_tab = active and active.origin_tab
 
     if valid_tab(origin_tab) then
       vim.api.nvim_set_current_tabpage(origin_tab)
@@ -82,15 +71,19 @@ function M.open_target(path, line)
       vim.cmd("normal! zz")
     end
 
-    cleanup_session()
+    if active then
+      cleanup_session(active)
+    end
     vim.cmd("checktime")
   end)
 end
 
 function M.open()
-  if valid_tab(state.tabpage) then
-    vim.api.nvim_set_current_tabpage(state.tabpage)
-    vim.cmd("startinsert")
+  if session and valid_tab(session.tabpage) then
+    vim.api.nvim_set_current_tabpage(session.tabpage)
+    if session.job then
+      vim.cmd.startinsert()
+    end
     return
   end
 
@@ -100,41 +93,68 @@ function M.open()
 
   vim.cmd("silent! writeall")
 
-  state.origin_tab = vim.api.nvim_get_current_tabpage()
-
+  local origin_tab = vim.api.nvim_get_current_tabpage()
   vim.cmd("tabnew")
+  local active = {
+    origin_tab = origin_tab,
+    tabpage = vim.api.nvim_get_current_tabpage(),
+    term_buf = vim.api.nvim_get_current_buf(),
+    cwd = vim.fn.getcwd(),
+  }
+  session = active
+  vim.bo[active.term_buf].bufhidden = "wipe"
+  vim.bo[active.term_buf].buflisted = false
 
-  state.tabpage = vim.api.nvim_get_current_tabpage()
-  state.term_buf = vim.api.nvim_get_current_buf()
-
-  vim.bo[state.term_buf].bufhidden = "wipe"
-  vim.bo[state.term_buf].buflisted = false
-
-  local colors = kitty_colors.get()
-  if colors then
-    kitty_colors.apply_palette(state.term_buf, colors)
-    vim.api.nvim_set_hl(color_namespace, "Normal", {
-      fg = colors.foreground,
-      bg = colors.background,
-    })
-    vim.api.nvim_set_hl(color_namespace, "NormalNC", { link = "Normal" })
-    vim.api.nvim_win_set_hl_ns(0, color_namespace)
-  end
-
-  vim.fn.termopen({ "jjui" }, {
-    env = {
-      JJUI_NVIM_SERVER = ensure_servername(),
-      JJUI_NVIM_PROGPATH = vim.v.progpath,
-    },
-    on_exit = function()
-      vim.schedule(function()
-        cleanup_session()
-        vim.cmd("checktime")
-      end)
+  local task = vim.async.run(kitty_colors.get_async)
+  local cancel = vim.api.nvim_create_autocmd("BufWipeout", {
+    buffer = active.term_buf,
+    once = true,
+    callback = function()
+      if session == active then
+        session = nil
+      end
+      task:close()
     end,
   })
+  task:on_complete(vim.schedule_wrap(function(_, colors)
+    if session ~= active or not valid_tab(active.tabpage) then
+      return
+    end
+    vim.api.nvim_del_autocmd(cancel)
+    local win = vim.iter(vim.api.nvim_tabpage_list_wins(active.tabpage)):find(function(candidate)
+      return vim.api.nvim_win_get_buf(candidate) == active.term_buf
+    end)
+    if not win then
+      cleanup_session(active)
+      return
+    end
+    if colors then
+      kitty_colors.apply_palette(active.term_buf, colors)
+      vim.api.nvim_set_hl(color_namespace, "Normal", { fg = colors.foreground, bg = colors.background })
+      vim.api.nvim_set_hl(color_namespace, "NormalNC", { link = "Normal" })
+      vim.api.nvim_win_set_hl_ns(win, color_namespace)
+    end
 
-  vim.cmd("startinsert")
+    active.job = vim.api.nvim_win_call(win, function()
+      return vim.fn.jobstart({ "jjui" }, {
+        term = true,
+        cwd = active.cwd,
+        env = {
+          JJUI_NVIM_SERVER = ensure_servername(),
+          JJUI_NVIM_PROGPATH = vim.v.progpath,
+        },
+        on_exit = vim.schedule_wrap(function()
+          cleanup_session(active)
+          vim.cmd.checktime()
+        end),
+      })
+    end)
+    if active.job <= 0 then
+      cleanup_session(active)
+    elseif vim.api.nvim_get_current_win() == win then
+      vim.cmd.startinsert()
+    end
+  end))
 end
 
 return M

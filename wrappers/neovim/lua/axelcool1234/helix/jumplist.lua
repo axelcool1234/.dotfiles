@@ -2,28 +2,13 @@ local position = require("axelcool1234.helix.position")
 local transaction_module = require("axelcool1234.helix.transaction")
 
 local M = {}
-
-local function positions_equal(left, right)
-  return left[1] == right[1] and left[2] == right[2]
-end
-
-local function entries_equal(left, right)
-  return positions_equal(left:anchor_cell(), right:anchor_cell()) and positions_equal(left:cursor(), right:cursor()) and left.goal_display_col == right.goal_display_col and (left:is_empty() == true) == (right:is_empty() == true)
-end
+local namespace = vim.api.nvim_create_namespace("axelcool1234-helix-jumplist")
+local replacements = require("axelcool1234.helix.jump_replacements").new(namespace)
 
 local function snapshots_equal(left, right)
-  if not left or not right then
-    return false
-  end
-  if left.buffer ~= right.buffer or (left.extend_mode == true) ~= (right.extend_mode == true) or (left.had_preview == true) ~= (right.had_preview == true) or left.selection:len() ~= right.selection:len() or left.selection.primary_index ~= right.selection.primary_index then
-    return false
-  end
-  for index, entry in ipairs(left.selection.ranges) do
-    if not right.selection.ranges[index] or not entries_equal(entry, right.selection.ranges[index]) then
-      return false
-    end
-  end
-  return true
+  return left ~= nil and right ~= nil
+    and left.buffer == right.buffer
+    and left.selection:has_same_positions(right.selection)
 end
 
 function M.new(opts)
@@ -48,19 +33,34 @@ function M.new(opts)
   local function create_jump(snapshot, reason)
     return {
       buffer = snapshot.buffer,
-      tracker = transaction_module.track_selection(snapshot.selection, { affinity = "inside" }),
-      extend_mode = snapshot.extend_mode == true,
+      changedtick = vim.api.nvim_buf_get_changedtick(snapshot.buffer),
+      endofline = vim.bo[snapshot.buffer].endofline,
+      owners = 1,
+      tracker = transaction_module.track_selection(snapshot.selection, {
+        affinity = "inside",
+        namespace = namespace,
+        fallback = false,
+      }),
+      release_watch = replacements.watch(snapshot.buffer),
       had_preview = snapshot.had_preview == true,
       reason = reason,
     }
   end
 
   local function cleanup_jump(jump)
-    if not jump or not jump.buffer or not vim.api.nvim_buf_is_valid(jump.buffer) then
-      return
+    jump.owners = jump.owners - 1
+    if jump.owners == 0 then
+      jump.release_watch()
+      if vim.api.nvim_buf_is_valid(jump.buffer) then
+        jump.tracker:clear()
+      end
     end
-    if jump.tracker then
-      jump.tracker:clear()
+  end
+
+  local function remove_jump(view, index)
+    cleanup_jump(table.remove(view.jumps, index))
+    if index < view.current then
+      view.current = view.current - 1
     end
   end
 
@@ -68,14 +68,14 @@ function M.new(opts)
     if not jump or not jump.buffer or not vim.api.nvim_buf_is_valid(jump.buffer) then
       return nil
     end
-    local selection = jump.tracker:resolve_selection({ keep = true, strict = true })
+    replacements.flush(jump.buffer)
+    local selection = jump.tracker:resolve_selection({ keep = true, expand_collapsed = true })
     if not selection then
       return nil
     end
     local snapshot = {
       buffer = jump.buffer,
       selection = selection,
-      extend_mode = jump.extend_mode,
       had_preview = jump.had_preview,
     }
     snapshot.cursor_pos = snapshot.selection:primary():cursor()
@@ -83,13 +83,23 @@ function M.new(opts)
   end
 
   local function cleanup_invalid_entries(view)
+    -- Read jump marks once per buffer. Only navigation and listing need the
+    -- selection geometry, so validation just checks that their IDs still exist.
+    local ids_by_buffer = {}
     for index = #view.jumps, 1, -1 do
-      if not resolve_snapshot(view.jumps[index]) then
-        cleanup_jump(view.jumps[index])
-        table.remove(view.jumps, index)
-        if index < view.current then
-          view.current = view.current - 1
+      local jump = view.jumps[index]
+      local ids = ids_by_buffer[jump.buffer]
+      if not ids then
+        ids = {}
+        if vim.api.nvim_buf_is_valid(jump.buffer) then
+          for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(jump.buffer, namespace, 0, -1, {})) do
+            ids[mark[1]] = true
+          end
         end
+        ids_by_buffer[jump.buffer] = ids
+      end
+      if not jump.tracker:has_all_marks(ids) then
+        remove_jump(view, index)
       end
     end
     view.current = math.max(1, math.min(view.current, #view.jumps + 1))
@@ -98,19 +108,15 @@ function M.new(opts)
   local function prune(view)
     local removed = 0
     while #view.jumps > snapshot_limit do
-      cleanup_jump(view.jumps[1])
-      table.remove(view.jumps, 1)
-      view.current = math.max(1, view.current - 1)
+      remove_jump(view, 1)
       removed = removed + 1
     end
     return removed
   end
 
   local function push_snapshot_to_view(view, snapshot, reason)
-    cleanup_invalid_entries(view)
     for index = #view.jumps, view.current, -1 do
-      cleanup_jump(view.jumps[index])
-      table.remove(view.jumps, index)
+      remove_jump(view, index)
     end
     local normalized = vim.tbl_extend("force", snapshot, { selection = snapshot.selection:copy() })
     local previous = resolve_snapshot(view.jumps[#view.jumps])
@@ -127,7 +133,9 @@ function M.new(opts)
     if not snapshot or not snapshot.buffer or not vim.api.nvim_buf_is_valid(snapshot.buffer) then
       return false
     end
-    return push_snapshot_to_view(view_for(win or current_win()), snapshot, reason)
+    local view = view_for(win or current_win())
+    cleanup_invalid_entries(view)
+    return push_snapshot_to_view(view, snapshot, reason)
   end
 
   function jumplist.push_current(reason)
@@ -199,7 +207,7 @@ function M.new(opts)
   function jumplist.items()
     local view = view_for(current_win())
     cleanup_invalid_entries(view)
-    local items = {}
+    local items, names = {}, {}
     for index = #view.jumps, 1, -1 do
       local snapshot = resolve_snapshot(view.jumps[index])
       if snapshot then
@@ -209,8 +217,12 @@ function M.new(opts)
         if label == "" then
           label = "<blank line>"
         end
-        local name = vim.api.nvim_buf_get_name(snapshot.buffer)
-        name = name == "" and "[No Name]" or vim.fn.fnamemodify(name, ":~:.")
+        local name = names[snapshot.buffer]
+        if not name then
+          name = vim.api.nvim_buf_get_name(snapshot.buffer)
+          name = name == "" and "[No Name]" or vim.fn.fnamemodify(name, ":~:.")
+          names[snapshot.buffer] = name
+        end
         items[#items + 1] = {
           index = index,
           buffer = snapshot.buffer,
@@ -231,11 +243,7 @@ function M.new(opts)
       for index = #view.jumps, 1, -1 do
         local jump = view.jumps[index]
         if jump.buffer == buffer then
-          cleanup_jump(jump)
-          table.remove(view.jumps, index)
-          if index < view.current then
-            view.current = view.current - 1
-          end
+          remove_jump(view, index)
         end
       end
       view.current = math.min(view.current, #view.jumps + 1)
@@ -261,10 +269,26 @@ function M.new(opts)
     cleanup_invalid_entries(source)
     jumplist.remove_view(target_win)
     local target = view_for(target_win)
+    local buffers = {}
     for _, jump in ipairs(source.jumps) do
-      local snapshot = resolve_snapshot(jump)
-      if snapshot then
-        target.jumps[#target.jumps + 1] = create_jump(snapshot, jump.reason)
+      local current = buffers[jump.buffer]
+      if not current then
+        current = {
+          changedtick = vim.api.nvim_buf_get_changedtick(jump.buffer),
+          endofline = vim.bo[jump.buffer].endofline,
+        }
+        buffers[jump.buffer] = current
+      end
+      if current.changedtick == jump.changedtick and current.endofline == jump.endofline then
+        jump.owners = jump.owners + 1
+        target.jumps[#target.jumps + 1] = jump
+      else
+        -- Resolve edited entries before cloning so a collapsed or merged
+        -- selection starts tracking from its current shape in the new view.
+        local snapshot = resolve_snapshot(jump)
+        if snapshot then
+          target.jumps[#target.jumps + 1] = create_jump(snapshot, jump.reason)
+        end
       end
     end
     target.current = math.min(source.current, #target.jumps + 1)

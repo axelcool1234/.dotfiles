@@ -8,7 +8,7 @@ local gitlinker = require("axelcool1234.gitlinker")
 local gh_dash = require("axelcool1234.gh_dash")
 local octo = require("axelcool1234.octo")
 local pickers = require("axelcool1234.pickers")
-local terminal = require("axelcool1234.terminal")
+local jjui = require("axelcool1234.jjui")
 local wk = require("which-key")
 
 local function normalize_key(entry)
@@ -205,6 +205,11 @@ local function set_register_prefix_mappings()
       helix.select_register(name)
     end, { silent = true, desc = "which_key_ignore" })
   end
+end
+
+local function find_char_mapping(kind)
+  -- A command RHS lets CmdAtom capture both the count and getcharstr payload.
+  return ('<Cmd>lua require("axelcool1234.helix").find_char_motion(%q)()<CR>'):format(kind)
 end
 
 local hidden_keys = {
@@ -487,7 +492,7 @@ local keys = {
   { "Page up", "<PageUp>", function() helix.scroll_page(-1) end },
   { "Page down", "<PageDown>", function() helix.scroll_page(1) end },
 
-  { "jjui", "<C-j>", terminal.open_jjui },
+  { "jjui", "<C-j>", jjui.open },
 
   { "Exit select mode", "<Esc>", helix.exit_select_mode },
 
@@ -501,10 +506,10 @@ local keys = {
   { "Right", "<Right>", helix.normal_motion("l") },
   { "Goto line start", "<Home>", helix.goto_line_start },
   { "Goto line end", "<End>", helix.goto_line_end },
-  { "Find next char", "f", helix.find_char_motion("f") },
-  { "Find previous char", "F", helix.find_char_motion("F") },
-  { "Till next char", "t", helix.find_char_motion("t") },
-  { "Till previous char", "T", helix.find_char_motion("T") },
+  { "Find next char", "f", find_char_mapping("f") },
+  { "Find previous char", "F", find_char_mapping("F") },
+  { "Till next char", "t", find_char_mapping("t") },
+  { "Till previous char", "T", find_char_mapping("T") },
   { "Search next", "n", function() helix.search_next("forward") end },
   { "Search previous", "N", function() helix.search_next("backward") end },
   { "Next word start", "w", function() helix.apply_word_motion("next_word_start") end },
@@ -523,7 +528,7 @@ local keys = {
   { "Open line below", "o", helix.open_line_below },
   { "Open line above", "O", helix.open_line_above },
   { "Replay macro", "q", helix.replay_macro, opts = { nowait = true } },
-  { "Record macro", "Q", helix.record_macro, opts = { nowait = true } },
+  { "Record macro", "Q", function() helix.record_macro(true) end, opts = { nowait = true } },
   { "Yank selection", "y", helix.yank_selection },
   { "Paste after", "p", helix.paste_after },
   { "Paste before", "P", helix.paste_before },
@@ -595,10 +600,10 @@ local keys = {
   { "Close the current buffer.", "gq", buffers.close_current_buffer },
   { "Close the current buffer forcefully, ignoring unsaved changes.", "gQ", function() buffers.close_current_buffer(true) end },
 
-  { "Undo", "u", helix.undo },
-  { "Redo", "U", helix.redo },
-  { "Earlier history", "<A-u>", helix.earlier },
-  { "Later history", "<A-U>", helix.later },
+  { "Undo", "u", function() helix.undo(vim.v.count1) end },
+  { "Redo", "U", function() helix.redo(vim.v.count1) end },
+  { "Earlier history", "<A-u>", function() helix.earlier(vim.v.count1) end },
+  { "Later history", "<A-U>", function() helix.later(vim.v.count1) end },
   { "Save selection to jumplist", "<C-s>", helix.save_selection_to_jumplist },
   { "Jump backward on jumplist", "<C-o>", helix.jump_backward },
   { "Jump forward on jumplist", "<C-i>", helix.jump_forward },

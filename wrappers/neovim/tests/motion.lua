@@ -107,6 +107,19 @@ local function with_stubbed_input(value, run)
   end
 end
 
+local function with_stubbed_hunks(hunks, run)
+  local signs = require("gitsigns")
+  local original = signs.get_hunks
+  signs.get_hunks = function()
+    return hunks
+  end
+  local ok, err = xpcall(run, debug.traceback)
+  signs.get_hunks = original
+  if not ok then
+    error(err)
+  end
+end
+
 local function with_stubbed_getcharstr(values, run)
   local original_getcharstr = vim.fn.getcharstr
   local queue = type(values) == "table" and vim.deepcopy(values) or { values }
@@ -137,6 +150,11 @@ local function all_cursor_positions()
   end
 
   for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, {})) do
+    positions[#positions + 1] = { mark[2] + 1, mark[3] + 1 }
+  end
+
+  local native = vim.api.nvim_create_namespace("nvim.multicursor")
+  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(0, native, 0, -1, {})) do
     positions[#positions + 1] = { mark[2] + 1, mark[3] + 1 }
   end
 
@@ -282,6 +300,15 @@ local cases = {
     end,
   },
   {
+    name = "picker points with omitted quickfix endpoints select one grapheme",
+    run = function()
+      reset_case({ "before", "a文cd" }, 1, 0)
+      helix.select_picker_location({ lnum = 2, col = 2, end_lnum = 0, end_col = 0 })
+      assert_equal(selection_texts(), { "文" }, "quickfix uses zero when no end column is supplied")
+      assert_equal(vim.api.nvim_win_get_cursor(0), { 2, 1 }, "position the cursor at the reported byte")
+    end,
+  },
+  {
     name = "buffer round trips preserve Helix selections",
     run = function()
       reset_case({ "alpha beta" }, 1, 0)
@@ -320,6 +347,14 @@ local cases = {
     run = function()
       with_fresh_jumplist_tab(function()
         reset_case({ "alpha beta" }, 1, 0)
+        local source_buffer = vim.api.nvim_get_current_buf()
+        local other_buffer = vim.api.nvim_create_buf(true, false)
+        vim.api.nvim_buf_set_lines(other_buffer, 0, -1, false, { "other record" })
+        vim.api.nvim_set_current_buf(other_buffer)
+        helix.select_whole_buffer()
+        helix.select_regex_matches("record")
+        vim.api.nvim_set_current_buf(source_buffer)
+
         helix.select_whole_buffer()
         helix.select_regex_matches("alpha|beta")
         helix.save_selection_to_jumplist()
@@ -329,18 +364,21 @@ local cases = {
         local target_win = vim.api.nvim_get_current_win()
         assert_equal(selection_texts(), { "alpha", "beta" }, "the new view should clone the source selections")
         assert_equal(#jumplist_items(), 1, "the new view should clone the source jumplist")
+        vim.api.nvim_set_current_buf(other_buffer)
+        assert_equal(selection_texts(), { "record" }, "the new view should also clone the inactive buffer's selections")
 
         vim.api.nvim_set_current_win(source_win)
         assert_equal(selection_texts(), { "alpha", "beta" }, "the source view should retain its selections")
         assert_equal(#jumplist_items(), 1, "the source view should retain its jumplist")
         vim.api.nvim_win_close(target_win, true)
+        vim.api.nvim_buf_delete(other_buffer, { force = true })
       end)
     end,
   },
   {
     name = "line-bound selection operations match Helix",
     run = function()
-      reset_case({ "alpha", "beta", "gamma" }, 2, 1)
+      reset_case({ "alpha", "beta", "gamma-long" }, 2, 1)
       helix.extend_to_line_bounds()
       assert_equal(selection_texts(), { "beta\n" }, "X should select the whole current line")
 
@@ -348,6 +386,72 @@ local cases = {
       helix.normal_motion("j")()
       helix.shrink_to_line_bounds()
       assert_equal(selection_texts(), { "beta\n" }, "alt-x should discard incomplete edge lines")
+    end,
+  },
+  {
+    name = "shrinking line bounds handles partial rows and an unterminated final row",
+    run = function()
+      reset_case({ "abc", "def" }, 1, 1)
+      feed("vj<M-x>")
+      assert_equal(helix.current_selection():texts(), { "d" }, "a selection with no complete lines should collapse to the next row")
+      assert_equal(helix.primary_range():cursor(), { 2, 1 }, "the cursor should land on the first cell of that row")
+
+      reset_case({ "abc", "last" }, 1, 1)
+      helix.select_regex_matches([[bc\nlast]])
+      helix.shrink_to_line_bounds()
+      assert_equal(selection_texts(), { "last" }, "an unterminated final row can still be fully selected")
+    end,
+  },
+  {
+    name = "counted shifts keep disjoint selections and undo as one change",
+    run = function()
+      reset_case({ "TAG one", "keep", "TAG TAG" }, 1, 0)
+      vim.bo.expandtab = true
+      vim.bo.shiftwidth = 2
+      helix.select_regex_matches("TAG")
+      feed("2>")
+      assert_equal(current_lines(), { "    TAG one", "keep", "    TAG TAG" }, "each selected row should shift once per count")
+      assert_equal(selection_texts(), { "TAG", "TAG", "TAG" }, "the indent should leave the selections on their original text")
+      helix.undo()
+      assert_equal(current_lines(), { "TAG one", "keep", "TAG TAG" }, "one undo should restore all shifted rows")
+      assert_equal(selection_texts(), { "TAG", "TAG", "TAG" }, "undo should restore the original selections")
+    end,
+  },
+  {
+    name = "counted shifts preserve indent accumulated in previous steps",
+    run = function()
+      reset_case({ "a" }, 1, 0)
+      vim.bo.expandtab = false
+      vim.bo.preserveindent = true
+      vim.bo.shiftwidth = 2
+      vim.bo.tabstop = 4
+      feed("2>")
+      assert_equal(current_lines(), { "  \ta" }, "preserveindent should retain the spaces from the first shift")
+    end,
+  },
+  {
+    name = "linewise shifts keep their direction in right-to-left windows",
+    run = function()
+      reset_case({ "abc" }, 1, 0)
+      vim.bo.expandtab = true
+      vim.bo.shiftwidth = 2
+      local previous = vim.wo.rightleft
+      vim.wo.rightleft = true
+      helix.shift_right()
+      vim.wo.rightleft = previous
+      assert_equal(current_lines(), { "  abc" }, "shift right should add indentation in a mirrored window")
+    end,
+  },
+  {
+    name = "right shift skips rows containing only whitespace",
+    run = function()
+      reset_case({ "first", "  \t", "\u{3000}", "", "    last" }, 1, 0)
+      vim.bo.expandtab = true
+      vim.bo.shiftwidth = 4
+      feed("v%2>")
+      assert_equal(current_lines(), { "        first", "  \t", "\u{3000}", "", "            last" },
+        "counted indent should leave ASCII and Unicode blank rows alone")
+      assert_equal(vim.g.helix_mode_label, "NORMAL", "right shift should exit Select mode")
     end,
   },
   {
@@ -396,6 +500,74 @@ local cases = {
     end,
   },
   {
+    name = "joins preserve Select mode and restore the final newline through history",
+    run = function()
+      reset_case({ "join é" }, 1, 0)
+      vim.bo.endofline = true
+      feed("vlJ")
+      assert_equal(vim.bo.endofline, false, "J should join the last line to its virtual successor")
+      assert_equal(selection_texts(), { "jo" }, "joining the final newline should keep the selection")
+      assert_equal(vim.g.helix_mode_label, "SELECT", "J should keep Select mode active")
+      feed("u")
+      assert_equal(vim.bo.endofline, true, "undo should restore the final newline")
+      feed("U")
+      assert_equal(vim.bo.endofline, false, "redo should remove the final newline again")
+      assert_equal(vim.g.helix_mode_label, "SELECT", "undo and redo should keep Select mode active")
+    end,
+  },
+  {
+    name = "joining through a blank row maps selection edges and native extmarks",
+    run = function()
+      reset_case({ "join 界 ", " ", " é", "tail" }, 1, 0)
+      local namespace = vim.api.nvim_create_namespace("helix-test-join")
+      local mark = vim.api.nvim_buf_set_extmark(0, namespace, 2, 1, {})
+      feed("v2jJ")
+      assert_equal(current_lines(), { "join 界  é", "tail" }, "J should insert one separator through the blank row")
+      assert_equal(selection_texts(), { "join 界  " }, "the selection ending after the trimmed indent should include the separator")
+      assert_equal(vim.api.nvim_buf_get_extmark_by_id(0, namespace, mark, {}), { 0, #"join 界  " },
+        "the native extmark should stay on the untrimmed text")
+
+      reset_case({ "AX", "  β" }, 1, 0)
+      helix.select_whole_buffer()
+      helix.select_regex_matches("AX|^[ ]+")
+      feed("vJ")
+      assert_equal(selection_texts(), { "AX", "β" }, "a fully trimmed selection should select the grapheme at its mapped location")
+    end,
+  },
+  {
+    name = "blank-line insertion on a zero-byte file survives undo and redo",
+    run = function()
+      local path = vim.fn.tempname()
+      vim.fn.writefile({}, path)
+      vim.cmd.edit({ args = { path }, bang = true })
+      assert_equal(position.has_final_newline(0), false, "the fixture should start with zero bytes")
+
+      feed("2]<Space>")
+      assert_equal(current_lines(), { "", "" }, "an empty buffer should get exactly two blank lines")
+      assert_equal(position.has_final_newline(0), true, "the second line should end in a newline")
+      assert_equal(helix.current_selection():primary().head.row, 3, "the original point should follow both newlines")
+      feed("u")
+      assert_equal(position.has_final_newline(0), false, "undo should restore a zero-byte buffer")
+      feed("U")
+      assert_equal(current_lines(), { "", "" }, "redo should restore both blank lines")
+      assert_equal(position.has_final_newline(0), true, "redo should restore the final newline")
+      vim.cmd.enew({ bang = true })
+      vim.fn.delete(path)
+    end,
+  },
+  {
+    name = "blank lines below a directed selection stay outside it",
+    run = function()
+      reset_case({ "first", "é" }, 1, 0)
+      vim.bo.endofline = true
+      feed("v%<M-;>2]<Space>")
+      assert_equal(current_lines(), { "first", "é", "", "" }, "two blank lines should be appended")
+      assert_equal(selection_texts(), { "first\né\n" }, "the old final newline should be the selection's last grapheme")
+      assert_equal(helix.current_selection():primary():direction(), -1, "the selection should stay backward")
+      assert_equal(vim.g.helix_mode_label, "SELECT", "blank-line insertion should keep Select mode active")
+    end,
+  },
+  {
     name = "syntax selections expand and shrink",
     run = function()
       reset_case({ "return foo(bar)" }, 1, 11)
@@ -430,6 +602,33 @@ local cases = {
       helix.shrink_selection()
       assert_equal(selection_texts(), { '[editor.cursor-shape]\ninsert = "bar"\n' },
         "shrinking from the fence should restore the injected selection")
+    end,
+  },
+  {
+    name = "textobjects use the tree for the active fence when a language has several injections",
+    run = function()
+      local lines = {
+        "Intro", "```lua", "-- lead", "local function first()", "  return 'alpha'", "end", "```",
+        "Spacer", "```lua", "-- lead", "local function second()", "  return 'beta'", "end", "```", "Outro",
+      }
+      local second = "local function second()\n  return 'beta'\nend"
+      reset_case(lines, 10, 0)
+      start_treesitter("markdown")
+      assert(vim.treesitter.get_parser(0)):parse(true)
+      feed("]f")
+      assert_equal(selection_texts(), { second }, "]f should navigate inside the second Lua fence")
+
+      reset_case(lines, 12, 3)
+      start_treesitter("markdown")
+      assert(vim.treesitter.get_parser(0)):parse(true)
+      feed("maf")
+      assert_equal(selection_texts(), { second }, "maf should use the Lua tree containing the cursor")
+
+      helix.keep_primary_selection_or_cursor()
+      vim.api.nvim_buf_set_lines(0, 10, 11, false, { "local function renamed()" })
+      vim.api.nvim_win_set_cursor(0, { 10, 0 })
+      feed("]f")
+      assert_equal(selection_texts(), { "local function renamed()\n  return 'beta'\nend" }, "a later command should read the edited tree")
     end,
   },
   {
@@ -745,14 +944,7 @@ local cases = {
     run = function()
       reset_case({ "abc", "abc" }, 1, 3)
       helix.copy_selection_on_adjacent_line(1)
-      helix.insert_mode()
-
-      local backspace_map = vim.fn.maparg("<BS>", "i", false, true)
-      assert(type(backspace_map.callback) == "function", "multi-insert should install a buffer-local insert backspace handler")
-      backspace_map.callback()
-      vim.wait(100)
-      finish_headless_insert()
-      vim.wait(100)
+      feed("i<BS><Esc>")
 
       assert_equal(current_lines(), { "ab", "ab" }, "backspace in multi-insert should delete before every active cursor")
       assert_equal(all_cursor_positions(), { { 1, 3 }, { 2, 3 } }, "escaping multi-insert backspace should keep both cursors aligned")
@@ -763,13 +955,7 @@ local cases = {
     run = function()
       reset_case({ "∀ab", "∀ab" }, 1, 4)
       helix.copy_selection_on_adjacent_line(1)
-      helix.insert_mode()
-
-      local backspace_map = vim.fn.maparg("<BS>", "i", false, true)
-      backspace_map.callback()
-      vim.wait(100)
-      finish_headless_insert()
-      vim.wait(100)
+      feed("i<BS><Esc>")
 
       assert_equal(current_lines(), { "∀b", "∀b" }, "backspace should delete the character before every cursor")
       assert_equal(all_cursor_positions(), { { 1, 4 }, { 2, 4 } }, "backspace after a multibyte symbol should leave every cursor before the suffix")
@@ -1021,26 +1207,35 @@ local cases = {
     end,
   },
   {
-    name = "open_line_below keeps cursor at insertion endpoint on escape",
+    name = "empty-line insertion encodes indent using variable tab stops",
+    run = function()
+      reset_case({ "main", "", "tail" }, 2, 0)
+      vim.bo.tabstop = 4
+      vim.bo.vartabstop = "3,6"
+      vim.bo.expandtab = false
+      vim.bo.indentexpr = "9"
+      helix.insert_at_line_start()
+      assert_equal(current_lines(), { "main", "\t\t", "tail" }, "the indent should cover exactly nine display cells")
+      assert_equal(vim.api.nvim_win_get_cursor(0), { 2, 2 }, "Insert mode should start after the variable-width tabs")
+      finish_headless_insert()
+    end,
+  },
+  {
+    name = "open line below keeps its cursor on the inserted text",
     run = function()
       reset_case({ "abc" }, 1, 3)
-      helix.open_line_below()
-      simulate_headless_insert("xyz")
-      assert_equal(current_lines(), { "abc", "xyz" }, "open_line_below should preserve the inserted text in headless mode")
+      feed("oxyz<Esc>")
+      assert_equal(current_lines(), { "abc", "xyz" }, "o should insert the text on the new line")
       assert_equal(state_module.current_pos_1indexed(), { 2, 3 }, "escaping o should keep the cursor at the insertion endpoint")
     end,
   },
   {
-    name = "open_line_above keeps cursor at insertion endpoint on escape",
+    name = "open line above keeps its cursor on the inserted text",
     run = function()
       reset_case({ "abc" }, 1, 3)
-      helix.open_line_above()
-      vim.wait(50)
-      vim.api.nvim_buf_set_text(0, 0, 0, 0, 0, { "up" })
-      finish_headless_insert()
-      vim.wait(100)
-      assert_equal(current_lines(), { "up", "abc" }, "open_line_above should preserve the inserted text in headless mode")
-      assert_equal(state_module.current_pos_1indexed(), { 1, 3 }, "escaping O should keep the cursor at the insertion endpoint")
+      feed("Oup<Esc>")
+      assert_equal(current_lines(), { "up", "abc" }, "O should insert the text on the new line")
+      assert_equal(state_module.current_pos_1indexed(), { 1, 2 }, "escaping O should leave the cursor on the last inserted character")
     end,
   },
   {
@@ -1082,6 +1277,50 @@ local cases = {
       helix.copy_selection_on_adjacent_line(-1, 2)
       assert_equal(all_cursor_positions(), { { 2, 5 }, { 3, 5 }, { 4, 5 } }, "2 alt-C should create two new clones above")
       assert_equal(vim.api.nvim_win_get_cursor(0), { 2, 4 }, "counted alt-C should make the newest upper clone primary")
+    end,
+  },
+  {
+    name = "vertical cloning skips displayed cells inside tabs and wide characters",
+    run = function()
+      reset_case({ " a", "\ta", "界a", " é" }, 1, 1)
+      vim.bo.tabstop = 4
+      helix.copy_selection_on_adjacent_line(1)
+      assert_equal(all_cursor_positions(), { { 1, 2 }, { 4, 2 } }, "C should land only on an exact display column")
+    end,
+  },
+  {
+    name = "vertical cloning can continue when the primary has reached EOF",
+    run = function()
+      reset_case({ "TAG1", "word", "TAG2" }, 1, 0)
+      helix.select_whole_buffer()
+      helix.select_regex_matches("TAG[12]")
+      helix.rotate_selections("forward")
+      assert_equal(helix.current_selection():primary():cursor()[1], 3, "the primary should start on the last row")
+      helix.copy_selection_on_adjacent_line(1, 2)
+      assert_equal(selection_texts(), { "TAG1", "word", "TAG2" }, "the other selection should clone")
+      assert_equal(helix.current_selection().primary_index, 3, "the primary should stay on the last row")
+    end,
+  },
+  {
+    name = "vertical cloning resets the desired column when no row can be copied",
+    run = function()
+      reset_case({ "\t  TAG", "界", "\t  NEXT" }, 1, 3)
+      vim.bo.tabstop = 4
+      feed("jCj")
+      assert_equal(all_cursor_positions(), { { 3, 1 } }, "the next j should follow the actual column of the short row")
+    end,
+  },
+  {
+    name = "splitting newline-only selections keeps newline cells and chooses the first piece",
+    run = function()
+      reset_case({ "alpha", "", "beta" }, 1, 0)
+      helix.select_whole_buffer()
+      helix.select_regex_matches([[\n]])
+      helix.rotate_selections("forward")
+      assert_equal(helix.current_selection().primary_index, 2, "the last newline should be primary")
+      helix.split_selection_by_line()
+      assert_equal(helix.current_selection():texts(), { "\n", "\n" }, "<A-s> should keep the newline-only pieces")
+      assert_equal(helix.current_selection().primary_index, 1, "<A-s> should choose the first split piece")
     end,
   },
   {
@@ -1230,6 +1469,68 @@ local cases = {
     end,
   },
   {
+    name = "search includes matches adjacent to the selection on either side",
+    run = function()
+      reset_case({ "x∀ ∀" }, 1, 0)
+      helix.search_regex()
+      feed_deferred("∀<CR>", 20, 300)
+      assert_equal(helix.primary_range():cursor(), { 1, 2 }, "forward search should select the adjacent match")
+
+      reset_case({ "∀ ∀x" }, 1, 7)
+      helix.search_regex_backward()
+      feed_deferred("∀<CR>", 20, 300)
+      assert_equal(helix.primary_range():cursor(), { 1, 3 }, "backward search should select the adjacent match")
+    end,
+  },
+  {
+    name = "search repeat consumes a count in either direction",
+    run = function()
+      reset_case({ "x tag tag tag tag" }, 1, 0)
+      helix.search_regex()
+      feed_deferred("tag<CR>", 20, 300)
+      feed("2n")
+      assert_equal(helix.primary_range():start_cell(), { 1, 11 }, "2n should select the third match")
+      feed("2N")
+      assert_equal(helix.primary_range():start_cell(), { 1, 3 }, "2N should return to the first match")
+    end,
+  },
+  {
+    name = "search selects multiline matches and newlines",
+    run = function()
+      reset_case({ "xtag", "界 next", "tag", "👩‍💻 tail", "tag", "∀ end" }, 1, 0)
+      vim.v.errmsg = ""
+      helix.search_regex()
+      feed_deferred([[tag\n(界|👩‍💻|∀)|tag]] .. "<CR>", 20, 300)
+      assert_equal(vim.v.errmsg, "", "confirmation must use the compiled pattern without also running the raw prompt")
+      assert_equal(helix.primary_range():text(), "tag\n界", "the first native alternative can span two lines")
+      feed("2n")
+      assert_equal(helix.primary_range():text(), "tag\n∀", "counted search must advance across both lines")
+      feed("N")
+      assert_equal(helix.primary_range():text(), "tag\n👩‍💻", "backward search must recover the same extent")
+
+      reset_case({ "xtag", "next" }, 1, 0)
+      helix.search_regex()
+      feed_deferred([[\n]] .. "<CR>", 20, 300)
+      assert_equal(helix.primary_range():text(), "\n", "a match ending at column one includes the preceding newline")
+    end,
+  },
+  {
+    name = "search preserves empty and explicit regex endpoints",
+    run = function()
+      reset_case({ "xb" }, 1, 0)
+      helix.search_regex()
+      feed_deferred("a*|b<CR>", 20, 300)
+      assert_equal(primary_selection_range(), nil, "an empty first alternative must not backtrack into a consuming match")
+
+      reset_case({ "x tag tag" }, 1, 0)
+      helix.search_regex()
+      feed_deferred([[t\zsa\zeg]] .. "<CR>", 20, 300)
+      assert_equal(helix.primary_range():text(), "a", "Vim's explicit match endpoints still select the reported text")
+      feed("n")
+      assert_equal(helix.primary_range():start_cell(), { 1, 8 }, "repeat must use the next reported start")
+    end,
+  },
+  {
     name = "backward search starts backward but n and N keep fixed directions",
     run = function()
       reset_case({ "alpha beta alpha gamma alpha" }, 1, 17)
@@ -1362,6 +1663,28 @@ local cases = {
 
       helix.normal_motion("h")()
       assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 3 }, "h from a line start should move back to the previous line newline cell")
+    end,
+  },
+  {
+    name = "l retains logical EOF after a terminal newline",
+    run = function()
+      reset_case({ "ab" }, 1, 0)
+      vim.bo.endofline = true
+      feed("9l")
+      assert_equal(helix.primary_range():cursor(), { 2, 1 }, "l should stop after the terminal newline")
+      assert(helix.primary_range():is_empty(), "there is no cell after the terminal newline")
+      assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 2 }, "the real cursor should project onto the physical row")
+
+      feed("h")
+      assert_equal(helix.primary_range():cursor(), { 1, 3 }, "the first h should return to the newline cell")
+      assert_equal(helix.primary_range():text(), "\n", "the cursor range should contain the terminal newline")
+      feed("h")
+      assert_equal(helix.primary_range():text(), "b", "the second h should return to the final text cell")
+
+      reset_case({ "ab" }, 1, 0)
+      feed("9l")
+      assert_equal(helix.primary_range():cursor(), { 1, 3 }, "an unterminated line ends on its physical row")
+      assert(helix.primary_range():is_empty(), "the end of an unterminated file should be empty")
     end,
   },
   {
@@ -2344,7 +2667,32 @@ local cases = {
       leave_single_preview_active()
       helix.goto_paragraph("forward")
       assert_equal(selection_texts(), { "Notes:\n- one\n- two" }, "]p from a separator before the final paragraph should include the paragraph through eof")
-      assert_equal(vim.api.nvim_win_get_cursor(0), { 5, 5 }, "]p should leave the cursor on the eof cell of the final paragraph")
+      assert_equal(vim.api.nvim_win_get_cursor(0), { 5, 4 }, "]p should leave the cursor on the last grapheme of an unterminated paragraph")
+    end,
+  },
+  {
+    name = "next paragraph includes a trailing blank line at EOF",
+    run = function()
+      reset_case({ "final paragraph", "" }, 1, 0)
+      vim.bo.endofline = true
+      helix.goto_paragraph("forward")
+      assert_equal(selection_texts(), { "final paragraph\n\n" }, "]p should include the last separator")
+      assert_equal(vim.api.nvim_win_get_cursor(0), { 2, 0 }, "]p should land on the last newline")
+
+      reset_case({ "final paragraph", "\r" }, 1, 0)
+      helix.goto_paragraph("forward")
+      assert_equal(selection_texts(), { "final paragraph\n\r" }, "]p should include an unterminated separator")
+      assert_equal(helix.current_selection().ranges[1]:cursor(), { 2, 1 }, "]p should land on the last cell")
+
+      reset_case({ "first", "", "last", "" }, 1, 0)
+      vim.bo.endofline = true
+      helix.goto_paragraph("forward")
+      helix.repeat_last_motion()
+      assert_equal(selection_texts(), { "last\n\n" }, "repeat should include the last separator")
+
+      reset_case({ "first", "", "last" }, 1, 0)
+      helix.goto_paragraph("forward")
+      assert_equal(selection_texts(), { "first\n\n" }, "the next paragraph can start on the last row")
     end,
   },
   {
@@ -2356,6 +2704,40 @@ local cases = {
 
       helix.repeat_last_motion()
       assert_equal(selection_texts(), { "two\n\n" }, "alt-dot should repeat the last paragraph motion")
+    end,
+  },
+  {
+    name = "counted paragraph motions select across runs and retain their count on repeat",
+    run = function()
+      reset_case({ "one", "", "two", "", "three", "", "four", "", "five", "", "six", "", "seven", "" }, 1, 0)
+      feed("2]p")
+      assert_equal(selection_texts(), { "one\n\ntwo\n\n" }, "the count applies from the current paragraph")
+      feed("2<M-.>")
+      assert_equal(selection_texts(), { "five\n\nsix\n\n" }, "each repeat uses the original count")
+      feed("<M-S-.>")
+      assert_equal(selection_texts(), { "five\n\nsix\n\n" }, "reverse repeat retains the count and the directed endpoints")
+      assert_equal(helix.primary_range():direction(), -1, "backward paragraphs should leave the cursor at the start")
+    end,
+  },
+  {
+    name = "counted diagnostics advance from the selected range's cursor",
+    run = function()
+      reset_case({ "p∀xyz" }, 1, 0)
+      local namespace = vim.api.nvim_create_namespace("motion-test-diagnostic-count")
+      vim.diagnostic.set(namespace, 0, {
+        { lnum = 0, col = 1, end_lnum = 0, end_col = 5, message = "wide range" },
+        { lnum = 0, col = 2, end_lnum = 0, end_col = 4, message = "same grapheme" },
+        { lnum = 0, col = 4, end_lnum = 0, end_col = 5, message = "nested range" },
+        { lnum = 0, col = 5, end_lnum = 0, end_col = 6, message = "following range" },
+      })
+      feed("2]d")
+      assert_equal(selection_texts(), { "y" }, "2]d should continue from the first diagnostic's end")
+      feed("[d")
+      assert_equal(selection_texts(), { "x" }, "[d should visit the nearest preceding diagnostic")
+      feed("[d")
+      assert_equal(selection_texts(), { "∀x" }, "diagnostics inside the same grapheme should share a stop")
+      assert_equal(helix.primary_range():direction(), -1, "a backward jump should preserve its direction")
+      vim.diagnostic.reset(namespace, 0)
     end,
   },
   {
@@ -2387,6 +2769,47 @@ local cases = {
 
       helix.repeat_last_motion()
       assert_equal(selection_texts(), { "warn" }, "alt-dot should repeat the last diagnostic motion")
+    end,
+  },
+  {
+    name = "counted diagnostic repeat advances once per step and records intermediate selections",
+    run = function()
+      with_fresh_jumplist_tab(function()
+        reset_case({ "start", "one", "δύο", "three", "four", "five" }, 1, 0)
+        local ns = vim.api.nvim_create_namespace("motion-test-counted-diagnostic-repeat")
+        local diagnostics = {}
+        for row = 2, 6 do
+          diagnostics[#diagnostics + 1] = { lnum = row - 1, col = 0, message = tostring(row) }
+        end
+        vim.diagnostic.set(ns, 0, diagnostics)
+
+        local get_diagnostics = vim.diagnostic.get
+        local open_float = vim.diagnostic.open_float
+        local reads, floats = 0, 0
+        vim.diagnostic.get = function(...)
+          reads = reads + 1
+          return get_diagnostics(...)
+        end
+        vim.diagnostic.open_float = function()
+          floats = floats + 1
+        end
+        local ok, err = pcall(feed, "]d3<M-.>")
+        vim.diagnostic.get, vim.diagnostic.open_float = get_diagnostics, open_float
+        assert(ok, err)
+        assert_equal(helix.primary_range():cursor(), { 5, 1 }, "3 Alt-dot should advance three diagnostics")
+        assert_equal({ reads, floats }, { 2, 2 }, "each mapping should read diagnostics and display a float once")
+        local recorded = {}
+        for _, item in ipairs(jumplist_items()) do
+          recorded[#recorded + 1] = item.cursor_pos[1]
+        end
+        assert_equal(recorded, { 4, 3, 2, 1 }, "repeat should save each selection along the way")
+
+        feed("2<M-S-.>")
+        assert_equal(helix.primary_range():cursor(), { 3, 1 }, "reverse should visit two preceding diagnostics")
+        feed("<M-.>")
+        assert_equal(helix.primary_range():cursor(), { 4, 1 }, "reverse should preserve the remembered direction")
+        vim.diagnostic.reset(ns, 0)
+      end)
     end,
   },
   {
@@ -2423,42 +2846,89 @@ local cases = {
     end,
   },
   {
+    name = "ampersand measures directed boundaries and preserves touching ranges",
+    run = function()
+      reset_case({ "a界X", "bbbb=X" }, 1, 0)
+      helix.select_whole_buffer()
+      helix.select_regex_matches("[界=]")
+      feed("&")
+      assert_equal(current_lines(), { "a  界X", "bbbb=X" }, "the forward head should include the entire wide grapheme")
+
+      reset_case({ "a==", "bbbb=    =" }, 1, 0)
+      helix.select_whole_buffer()
+      helix.select_regex_matches("[=]")
+      feed("&")
+      assert_equal(current_lines(), { "a   =    =", "bbbb=    =" }, "each gap should be padded independently")
+      assert_equal(selection_texts(), { "=", "=", "=", "=" }, "padding at a shared boundary should preserve both selections")
+    end,
+  },
+  {
+    name = "ampersand rejects selected line breaks and moves insertion points after padding",
+    run = function()
+      reset_case({ "a", "  long" }, 1, 0)
+      vim.bo.endofline = true
+      helix.select_whole_buffer()
+      helix.select_regex_matches("\\n")
+      feed("v&")
+      assert_equal(current_lines(), { "a", "  long" }, "a selected newline should make alignment decline the edit")
+      assert_equal(vim.g.helix_mode_label, "SELECT", "rejected alignment should keep Select mode")
+
+      feed("<Esc>")
+      helix.select_whole_buffer()
+      helix.select_regex_matches("$")
+      feed("&")
+      assert_equal(current_lines(), { "a     ", "  long" }, "alignment should pad an empty selection at the end of a line")
+      assert_equal(helix.current_selection().ranges[1].head.col, 6, "the empty selection should follow its padding")
+    end,
+  },
+  {
     name = "change motions extend in select mode",
     run = function()
-      local cache = require("gitsigns.cache").cache
-      reset_case({ "one", "two", "three", "four" }, 1, 0)
-      local first_bufnr = vim.api.nvim_get_current_buf()
-      cache[first_bufnr] = {
-        get_hunks = function()
-          return {
-            {
-              added = { start = 2, count = 2 },
-              vend = 3,
-            },
-          }
-        end,
-      }
-      helix.toggle_select_mode()
-      helix.goto_change("next")
-      assert_equal(selection_texts(), { "one\ntwo\nthree\n" }, "]g in select mode should extend from the anchor through the hunk")
-      cache[first_bufnr] = nil
+      with_stubbed_hunks({ { added = { start = 2, count = 2 } } }, function()
+        reset_case({ "one", "two", "three", "four" }, 1, 0)
+        helix.toggle_select_mode()
+        helix.goto_change("next")
+        assert_equal(selection_texts(), { "one\ntwo\nthree\n" }, "]g in select mode should extend from the anchor through the hunk")
 
-      reset_case({ "one", "two", "three", "four" }, 4, 0)
-      local second_bufnr = vim.api.nvim_get_current_buf()
-      cache[second_bufnr] = {
-        get_hunks = function()
-          return {
-            {
-              added = { start = 2, count = 2 },
-              vend = 3,
-            },
-          }
-        end,
-      }
-      helix.toggle_select_mode()
-      helix.goto_change("prev")
-      assert_equal(selection_texts(), { "two\nthree\nf" }, "[g in select mode should extend to the start of the previous hunk")
-      cache[second_bufnr] = nil
+        reset_case({ "one", "two", "three", "four" }, 4, 0)
+        helix.toggle_select_mode()
+        helix.goto_change("prev")
+        assert_equal(selection_texts(), { "two\nthree\nf" }, "[g in select mode should extend to the start of the previous hunk")
+      end)
+    end,
+  },
+  {
+    name = "change repeats retain the original count in both directions",
+    run = function()
+      reset_case({ "zero", "one", "gap", "two", "gap", "three", "gap", "four", "gap", "five", "end" }, 1, 0)
+      local hunks = {}
+      for row = 2, 10, 2 do
+        hunks[#hunks + 1] = { added = { start = row, count = 1 } }
+      end
+      with_stubbed_hunks(hunks, function()
+        feed("2]g")
+        assert_equal(selection_texts(), { "two\n" }, "select the second following hunk")
+        feed("2<M-.>")
+        assert_equal(selection_texts(), { "five\n" }, "repeat the original count and stop at the last hunk")
+        feed("<M-S-.>")
+        assert_equal(selection_texts(), { "three\n" }, "reverse repeat keeps the original count")
+        feed("[G<M-.>")
+        assert_equal(selection_texts(), { "three\n" }, "an edge jump preserves the preceding repeatable motion")
+      end)
+    end,
+  },
+  {
+    name = "deletion hunks select a cell at the deletion boundary",
+    run = function()
+      reset_case({ "unchanged", "界 text", "tail" }, 1, 0)
+      vim.bo.endofline = true
+      with_stubbed_hunks({ { added = { start = 1, count = 0 } }, { added = { start = 3, count = 0 } } }, function()
+        feed("]g")
+        assert_equal(selection_texts(), { "界" }, "use the first grapheme after the deletion")
+        feed("]G")
+        assert_equal(helix.primary_range():from(), position.boundary(4, 0), "the final deletion is at logical EOF")
+        assert(helix.primary_range():is_empty(), "a deletion at logical EOF has no following cell")
+      end)
     end,
   },
   {
@@ -2573,6 +3043,20 @@ local cases = {
       helix.clear_selected_register()
       assert_equal(vim.g.helix_selected_register, nil, "clearing the selected register should clear the shared lualine state")
       assert_equal(register_component.cond(), false, "lualine register indicator should disappear after clearing")
+    end,
+  },
+  {
+    name = "a queued register prefix survives cleanup for the previous command",
+    run = function()
+      for _, name in ipairs({ "a", "b" }) do
+        reset_case({ "ab" }, 1, 0)
+        helix.yank_selection("b")
+        feed('"ay"' .. name)
+        assert_equal(vim.g.helix_selected_register, name, "the newer prefix should survive scheduled cleanup")
+        feed("p")
+        assert_equal(current_lines(), { "aab" }, "the following command should use the pending register")
+        assert_equal(vim.g.helix_selected_register, nil, "the completed command should clear the register")
+      end
     end,
   },
   {
@@ -2731,6 +3215,43 @@ local cases = {
     end,
   },
   {
+    name = "a direct macro stop preserves the final key and recent native register edits",
+    run = function()
+      reset_case({ "one two three" }, 1, 0)
+      local saved = vim.fn.getreginfo("b")
+      vim.fn.setreg("b", "old", "v")
+      helix.select_register("B")
+      helix.record_macro()
+      feed("rQ")
+      vim.fn.setreg("b", { "updated", "block" }, "\0227")
+      local updated = vim.fn.getreginfo("b")
+      helix.record_macro()
+      local macro, native = helix.read_register("B"), vim.fn.getreginfo("b")
+      vim.fn.setreg("b", saved)
+
+      assert_equal(macro, { "rQ" }, "only a mapped stop contributes a Q to remove")
+      assert_equal(native, updated, "stopping should preserve values and register type at the end of recording")
+      reset_case({ "one two three" }, 1, 0)
+      feed('"Bq')
+      assert_equal(current_lines(), { "Qne two three" }, "the final operand should survive replay")
+    end,
+  },
+  {
+    name = "a native macro stop clears the Helix recording indicator",
+    run = function()
+      reset_case({ "one two three" }, 1, 0)
+      local saved = vim.fn.getreginfo("b")
+      helix.select_register("b")
+      helix.record_macro()
+      feed("w")
+      vim.cmd.normal({ args = { "q" }, bang = true })
+      local native = vim.fn.getreg("b")
+      vim.fn.setreg("b", saved)
+      assert_equal(vim.g.helix_macro_recording_register, nil, "RecordingLeave should clear the statusline indicator")
+      assert_equal(native, "w", "a native stop should complete the native recording")
+    end,
+  },
+  {
     name = "rotate selections changes primary selection in buffer order",
     run = function()
       reset_case({ "aa", "bb", "cc" }, 1, 0)
@@ -2744,6 +3265,34 @@ local cases = {
       helix.rotate_selections("backward")
       assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 1 }, "( should move the primary selection back in buffer order")
       assert_equal(selection_texts(), { "aa", "bb", "cc" }, "( should still leave selection contents unchanged")
+    end,
+  },
+  {
+    name = "rotation counts wrap forward and saturate backward",
+    run = function()
+      reset_case({ "aa bb cc" }, 1, 0)
+      helix.select_whole_buffer()
+      helix.select_regex_matches("aa|bb|cc")
+
+      feed("4)")
+      assert_equal(helix.primary_range():text(), "bb", "4) should advance one selection modulo three")
+      feed("4(")
+      assert_equal(helix.primary_range():text(), "bb", "4( should saturate at one full cycle")
+      feed("(")
+      assert_equal(helix.primary_range():text(), "aa", "an uncounted ( should move back one selection")
+    end,
+  },
+  {
+    name = "comma leaves the cursor of the backward primary selection",
+    run = function()
+      reset_case({ "aa 界b cc" }, 1, 0)
+      helix.select_whole_buffer()
+      helix.select_regex_matches("aa|界b|cc")
+      feed(")v<A-;>,")
+
+      assert_equal(selection_texts(), {}, ", should clear the preview")
+      assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 3 }, ", should leave the cursor at the primary head")
+      assert_equal(vim.g.helix_mode_label, "NORMAL", ", should exit select mode")
     end,
   },
   {
@@ -2764,6 +3313,36 @@ local cases = {
       assert_equal(selection_texts(), { "aa", "bb", "cc" }, "alt-( should restore the original selected texts")
       assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 1 }, "alt-( should restore the original primary selection")
       assert_equal(vim.g.helix_mode_label, "NORMAL", "rotating selection contents backward should stay in normal mode")
+    end,
+  },
+  {
+    name = "rotating adjacent contents keeps both selections through undo and redo",
+    run = function()
+      reset_case({ "ab!" }, 1, 0)
+      helix.select_whole_buffer()
+      helix.select_regex_matches("a|b")
+
+      feed("v<A-)>")
+      assert_equal(current_lines(), { "ba!" }, "rotation should swap the adjacent bytes")
+      assert_equal(selection_texts(), { "b", "a" }, "the rotated ranges should remain adjacent")
+      assert_equal(helix.current_selection().primary_index, 2, "the primary should follow the rotated content")
+      assert_equal(vim.g.helix_mode_label, "SELECT", "rotation should keep Select mode")
+
+      feed("u")
+      assert_equal(current_lines(), { "ab!" }, "undo should restore both bytes")
+      assert_equal(selection_texts(), { "a", "b" }, "undo should restore the separate ranges")
+      assert_equal(helix.current_selection().primary_index, 1, "undo should restore the original primary")
+      assert_equal(vim.g.helix_mode_label, "SELECT", "undo should keep Select mode")
+
+      feed("U")
+      assert_equal(current_lines(), { "ba!" }, "redo should reproduce the rotated bytes")
+      assert_equal(selection_texts(), { "b", "a" }, "redo should restore both rotated ranges")
+      assert_equal(helix.current_selection().primary_index, 2, "redo should restore the rotated primary")
+      assert_equal(vim.g.helix_mode_label, "SELECT", "redo should keep Select mode")
+
+      feed("<A-u><A-U>")
+      assert_equal(selection_texts(), { "b", "a" }, "earlier and later should recover the same rotated ranges")
+      assert_equal(vim.g.helix_mode_label, "SELECT", "earlier and later should keep Select mode")
     end,
   },
   {
@@ -2811,7 +3390,7 @@ local cases = {
     run = function()
       reset_case({ "alpha" }, 1, 0)
       vim.bo.commentstring = "// %s"
-      vim.bo.comments = "s1:/*,mb:*,ex:*/,://"
+      vim.bo.comments = "sO:* -,mO:*  ,exO:*/,s1:/*,mb:*,ex:*/,://"
       helix.select_whole_buffer()
       helix.select_regex_matches("alpha")
       helix.toggle_select_mode()
@@ -2825,6 +3404,21 @@ local cases = {
       assert_equal(current_lines(), { "alpha" }, "toggle block comments should unwrap an already block-commented selection")
       assert_equal(selection_texts(), { "alpha" }, "unwrapping block comments should still preserve the selection")
       assert_equal(vim.g.helix_mode_label, "NORMAL", "unwrapping block comments should stay in normal mode")
+    end,
+  },
+  {
+    name = "block comments use an end token without the x flag",
+    run = function()
+      reset_case({ "left alpha right" }, 1, 0)
+      vim.bo.commentstring = "<!-- %s -->"
+      vim.bo.comments = "s:<!--,m:    ,e:-->"
+      helix.select_regex_matches("alpha")
+
+      helix.toggle_block_comments()
+      assert_equal(current_lines(), { "left <!--alpha--> right" }, "e: should supply the closing block token")
+      helix.toggle_block_comments()
+      assert_equal(current_lines(), { "left alpha right" }, "uncomment should remove only the selected pair")
+      assert_equal(selection_texts(), { "alpha" }, "block comment toggles should retain the selection")
     end,
   },
   {
@@ -2849,14 +3443,17 @@ local cases = {
   {
     name = "increment with hash register offsets each selection",
     run = function()
-      reset_case({ "1", "1", "1" }, 1, 0)
+      reset_case({ "9 skip 1" }, 1, 0)
+      local namespace = vim.api.nvim_create_namespace("test-increment-unchanged-selection")
+      local mark = vim.api.nvim_buf_set_extmark(0, namespace, 0, 3, {})
       helix.select_whole_buffer()
-      helix.select_regex_matches("1")
+      helix.select_regex_matches("9|skip|1")
       helix.select_register("#")
 
       helix.increment()
-      assert_equal(current_lines(), { "2", "3", "4" }, "quote-hash control-a should increase the increment amount for each successive selection")
-      assert_equal(selection_texts(), { "2", "3", "4" }, "quote-hash control-a should keep selections on the updated values")
+      assert_equal(current_lines(), { "10 skip 4" }, "quote-hash control-a should count the skipped selection in the increment amount")
+      assert_equal(selection_texts(), { "10", "skip", "4" }, "quote-hash control-a should track both changed and unchanged ranges")
+      assert_equal(vim.api.nvim_buf_get_extmark_by_id(0, namespace, mark, {}), { 0, 4 }, "the mark inside unchanged text should only shift with the preceding edit")
     end,
   },
   {
@@ -2872,39 +3469,79 @@ local cases = {
     end,
   },
   {
-    name = "format selections uses lsp range formatting and preserves selection",
+    name = "async range formatting preserves selection and discards stale replies",
     run = function()
-      reset_case({ "alpha", "beta" }, 1, 0)
+      reset_case({ "alpha", "😀beta" }, 1, 0)
       helix.select_whole_buffer()
 
       local original_get_clients = vim.lsp.get_clients
-      local original_format = vim.lsp.buf.format
+      local requests, cancelled = {}, {}
+      local client = { name = "fake", offset_encoding = "utf-16" }
+      function client:request(method, params, callback)
+        assert_equal(method, "textDocument/rangeFormatting", "equal should request range formatting")
+        requests[#requests + 1] = { params = params, reply = callback }
+        return true, #requests
+      end
+      function client:cancel_request(id)
+        cancelled[id] = true
+      end
       vim.lsp.get_clients = function(opts)
         if opts and opts.method == "textDocument/rangeFormatting" then
-          return { { id = 1, name = "fake" } }
+          return { client }
         end
         return {}
       end
 
-      local captured_range = nil
-      vim.lsp.buf.format = function(opts)
-        captured_range = opts.range
-        vim.api.nvim_buf_set_text(0, 1, 0, 1, 0, { "  " })
-        vim.api.nvim_buf_set_text(0, 0, 0, 0, 0, { "  " })
-      end
+      local edits = {
+        { range = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 0 } }, newText = "  " },
+        { range = { start = { line = 1, character = 0 }, ["end"] = { line = 1, character = 0 } }, newText = "  " },
+      }
 
-      local ok, err = pcall(function()
+      local ok, err = xpcall(function()
         helix.format_selections()
-      end)
+        assert_equal(current_lines(), { "alpha", "😀beta" }, "equal should return while the server is pending")
+        assert_equal(requests[1].params.range, {
+          start = { line = 0, character = 0 },
+          ["end"] = { line = 1, character = 6 },
+        }, "the LSP range should use the client's character encoding")
+
+        helix.format_selections()
+        assert(vim.wait(200, function() return cancelled[1] end), "a newer request should cancel the older one")
+        requests[1].reply(nil, edits)
+        vim.wait(10)
+        assert_equal(current_lines(), { "alpha", "😀beta" }, "a cancelled reply should leave the buffer alone")
+        requests[2].reply(nil, edits)
+        assert(vim.wait(200, function() return current_lines()[1] == "  alpha" end), "format edits should arrive")
+        assert_equal(current_lines(), { "  alpha", "  😀beta" }, "equal should apply the formatter edits")
+        assert_equal(selection_texts(), { "alpha\n  😀beta" }, "equal should preserve the formatted selection")
+
+        helix.undo()
+        assert_equal(current_lines(), { "alpha", "😀beta" }, "one undo should revert the formatting")
+        assert_equal(selection_texts(), { "alpha\n😀beta" }, "undo should restore the original selection")
+
+        helix.format_selections()
+        vim.api.nvim_buf_set_text(0, 0, 0, 0, 0, "typed ")
+        requests[3].reply(nil, edits)
+        vim.wait(10)
+        assert_equal(current_lines(), { "typed alpha", "😀beta" }, "an edit should invalidate the outstanding formatting")
+
+        helix.format_selections()
+        vim.api.nvim_win_set_cursor(0, { 2, 4 })
+        requests[4].reply(nil, edits)
+        vim.wait(10)
+        assert_equal(current_lines(), { "typed alpha", "😀beta" }, "moving the cursor should invalidate the outstanding formatting")
+
+        helix.format_selections()
+        vim.api.nvim_buf_set_text(0, 0, 0, 0, 0, "again ")
+        assert(vim.wait(1500, function() return cancelled[5] end), "the request timeout should cancel formatting")
+        requests[5].reply(nil, edits)
+        vim.wait(10)
+        assert_equal(current_lines(), { "again typed alpha", "😀beta" }, "a timed-out reply should leave the buffer alone")
+      end, debug.traceback)
       vim.lsp.get_clients = original_get_clients
-      vim.lsp.buf.format = original_format
       if not ok then
         error(err)
       end
-
-      assert_equal(captured_range, { start = { 1, 0 }, ["end"] = { 2, 4 } }, "equal should request lsp range formatting for the current selection bounds")
-      assert_equal(current_lines(), { "  alpha", "  beta" }, "equal should apply the formatter edits")
-      assert_equal(selection_texts(), { "alpha\n  beta" }, "equal should preserve the selection on the formatted text")
     end,
   },
   {
@@ -2961,19 +3598,19 @@ local cases = {
   {
     name = "linewise paste after deletes inserts below current line",
     run = function()
-      reset_case({ "alpha", "beta", "gamma" }, 2, 0)
+      reset_case({ "alpha", "beta", "gamma", "tail" }, 2, 0)
 
       helix.extend_line()
       helix.delete("a")
-      assert_equal(current_lines(), { "alpha", "gamma" }, "x d should delete the selected whole line")
+      assert_equal(current_lines(), { "alpha", "gamma", "tail" }, "x d should delete the selected whole line")
 
       helix.paste_after("a")
-      assert_equal(current_lines(), { "alpha", "gamma", "beta" }, "p should paste a deleted whole line below the current line")
-      assert_equal(selection_texts(), { "beta" }, "p should leave the pasted line selected")
+      assert_equal(current_lines(), { "alpha", "gamma", "beta", "tail" }, "p should paste a deleted whole line below the current line")
+      assert_equal(selection_texts(), { "beta\n" }, "p should leave the pasted line selected")
     end,
   },
   {
-    name = "linewise paste after on last line appends a new line",
+    name = "linewise paste after an unterminated last line inserts at EOF",
     run = function()
       reset_case({ "alpha", "beta" }, 1, 0)
       helix.extend_line()
@@ -2981,8 +3618,53 @@ local cases = {
 
       reset_case({ "alpha", "beta" }, 2, 0)
       helix.paste_after("a")
-      assert_equal(current_lines(), { "alpha", "beta", "alpha" }, "p should append a linewise yank below the last line")
-      assert_equal(selection_texts(), { "alpha" }, "p should select the appended line")
+      assert_equal(current_lines(), { "alpha", "betaalpha" }, "p should append the yank at the end of the last line")
+      assert_equal(selection_texts(), { "alpha\n" }, "p should select the inserted text and its newline")
+      helix.undo()
+      assert_equal(current_lines(), { "alpha", "beta" }, "undo should restore the original lines")
+      assert_equal(position.has_final_newline(0), false, "undo should restore the missing final newline")
+      helix.redo()
+      assert_equal(selection_texts(), { "alpha\n" }, "redo should restore the selected suffix")
+    end,
+  },
+  {
+    name = "linewise paste selects each inserted block across shared and distinct rows",
+    run = function()
+      local original = { "yank é", "TAG a TAG", "TAG z", "tail" }
+      reset_case(original, 1, 0)
+      helix.select_whole_buffer()
+      helix.select_regex_matches("yank é\\n")
+      helix.yank_selection("a")
+      helix.select_whole_buffer()
+      helix.select_regex_matches("TAG")
+      helix.rotate_selections("forward")
+
+      feed('"a2p')
+      local block = "yank é\nyank é\n"
+      assert_equal(selection_texts(), { block, block, block }, "each paste should select its own two inserted lines")
+      assert_equal(all_cursor_positions(), { { 4, 8 }, { 6, 8 }, { 9, 8 } }, "ranges should account for earlier inserts")
+      assert_equal(helix.current_selection().primary_index, 2, "the selected primary should follow its own paste")
+      helix.undo()
+      assert_equal(current_lines(), original, "one undo should remove all of the inserted lines")
+      assert_equal(selection_texts(), { "TAG", "TAG", "TAG" }, "undo should restore the original targets")
+      helix.redo()
+      assert_equal(selection_texts(), { block, block, block }, "redo should restore every pasted block")
+    end,
+  },
+  {
+    name = "linewise paste preserves a trailing blank row",
+    run = function()
+      reset_case({ "α", "", "tail" }, 1, 0)
+      helix.select_whole_buffer()
+      helix.select_regex_matches("α\\n\\n")
+      helix.yank_selection("a")
+
+      reset_case({ "target" }, 1, 0)
+      helix.paste_after("a")
+      assert_equal(current_lines(), { "targetα", "" }, "linewise paste should preserve the blank row before EOF")
+      assert_equal(selection_texts(), { "α\n\n" }, "p should select both pasted line breaks")
+      helix.undo()
+      assert_equal(current_lines(), { "target" }, "one undo should revert both pasted rows")
     end,
   },
   {
@@ -3069,6 +3751,29 @@ local cases = {
       local ok, err = pcall(helix.goto_file_targets)
       assert_equal(ok, true, "gf should not error from a single-cell selection inside a filename-like token: " .. tostring(err))
       assert_equal(vim.fs.normalize(vim.api.nvim_buf_get_name(0)), vim.fs.normalize(child), "gf should auto-detect the whole token from a single-cell selection, not open the selected character")
+    end,
+  },
+  {
+    name = "gf resolves nested paths with braced variables",
+    run = function()
+      local dir = vim.fn.tempname()
+      local files = vim.fs.joinpath(dir, "docs", "subdir")
+      local child = vim.fs.joinpath(files, "%résumé.txt")
+      vim.fn.mkdir(files, "p")
+      vim.fn.writefile({ "child" }, child)
+      local source = vim.fs.joinpath(dir, "index.txt")
+      vim.fn.writefile({ 'see "${HELIX_TEST_TARGET}/subdir/%résumé.txt"' }, source)
+      vim.cmd.edit(vim.fn.fnameescape(source))
+      vim.api.nvim_win_set_cursor(0, { 1, 4 })
+      local jumps = #jumplist_items()
+
+      local old_dir = vim.env.HELIX_TEST_TARGET
+      vim.env.HELIX_TEST_TARGET = "docs"
+      local ok, err = pcall(helix.goto_file_targets)
+      vim.env.HELIX_TEST_TARGET = old_dir
+      assert_equal(ok, true, "gf should accept a braced path variable: " .. tostring(err))
+      assert_equal(vim.api.nvim_buf_get_name(0), child, "gf should open the complete filename relative to the source")
+      assert_equal(#jumplist_items(), jumps + 1, "opening a nested file should save one jump")
     end,
   },
   {
@@ -3539,6 +4244,43 @@ local jumplist_cases = {
     end,
   },
   {
+    name = "goto column counts graphemes and reaches a short line's newline",
+    run = function()
+      with_fresh_jumplist_tab(function()
+        reset_case({ "\t界é👩‍💻x", "a", "tail" }, 1, 0)
+        feed("3g|")
+        assert_equal(helix.primary_range():text(), "é", "3g| should count the tab and wide grapheme once each")
+        feed("v5g|")
+        assert_equal(selection_texts(), { "é👩‍💻x" }, "g| should extend from the original anchor in select mode")
+
+        reset_case({ "a", "tail" }, 1, 0)
+        feed("99g|")
+        assert_equal(helix.primary_range():text(), "\n", "a count past the line should reach the newline cell")
+        feed("h")
+      end)
+    end,
+  },
+  {
+    name = "motions and edits keep NUL cells in the buffer",
+    run = function()
+      with_fresh_jumplist_tab(function()
+        reset_case({ "a\0é界", "a\0z" }, 1, 0)
+        feed("2g|C")
+        assert_equal(helix.current_selection():texts(), { "\0", "\0" }, "a vertical clone should land on both NUL cells")
+
+        feed("rX")
+        assert_equal(current_lines(), { "aXé界", "aXz" }, "replacing both NULs should preserve the adjacent graphemes")
+        feed("u")
+        assert_equal(current_lines(), { "a\0é界", "a\0z" }, "undo should restore the NUL bytes")
+
+        feed("%~")
+        assert_equal(current_lines(), { "A\0É界", "A\0Z" }, "case toggles should process text on both sides of NUL")
+        feed("u")
+        assert_equal(current_lines(), { "a\0é界", "a\0z" }, "case undo should restore the complete buffer")
+      end)
+    end,
+  },
+  {
     name = "goto last accessed file records a jumplist entry",
     run = function()
       with_fresh_jumplist_tab(function()
@@ -3557,15 +4299,56 @@ local jumplist_cases = {
     run = function()
       with_fresh_jumplist_tab(function()
         reset_case({ "alpha" }, 1, 0)
-        local modified = vim.api.nvim_get_current_buf()
         feed("A!<Esc>")
-        vim.api.nvim_exec_autocmds("TextChanged", { buffer = modified })
         vim.cmd("enew!")
         vim.api.nvim_buf_set_lines(0, 0, -1, false, { "beta" })
         vim.api.nvim_win_set_cursor(0, { 1, 0 })
         assert_jumplist_push("last-modified-file", "goto_last_modified_file", function()
           helix.goto_last_modified_file()
         end)
+      end)
+    end,
+  },
+  {
+    name = "goto last modified file can switch in both directions",
+    run = function()
+      with_fresh_jumplist_tab(function()
+        reset_case({ "first" }, 1, 0)
+        local first = vim.api.nvim_get_current_buf()
+        local second = vim.api.nvim_create_buf(true, false)
+        vim.api.nvim_set_current_buf(second)
+        vim.api.nvim_buf_set_lines(second, 0, -1, false, { "second" })
+
+        feed("gm")
+        assert_equal(vim.api.nvim_get_current_buf(), first, "skip the current buffer without skipping its successor")
+        feed("gm")
+        assert_equal(vim.api.nvim_get_current_buf(), second, "keep both modified buffers in history")
+      end)
+    end,
+  },
+  {
+    name = "last modified buffers belong to the window that left them",
+    run = function()
+      with_fresh_jumplist_tab(function()
+        reset_case({ "first 界" }, 1, 0)
+        local first = vim.api.nvim_get_current_buf()
+        local second = vim.api.nvim_create_buf(true, false)
+        vim.api.nvim_set_current_buf(second)
+        local source = vim.api.nvim_get_current_win()
+        helix.split_current_view("vertical")
+        local clone = vim.api.nvim_get_current_win()
+
+        local third = vim.api.nvim_create_buf(true, false)
+        vim.api.nvim_set_current_buf(third)
+        vim.api.nvim_buf_set_lines(third, 0, -1, false, { "third é" })
+        vim.api.nvim_set_current_buf(second)
+
+        vim.api.nvim_set_current_win(source)
+        feed("gm")
+        assert_equal(vim.api.nvim_get_current_buf(), first, "the source view should use its own history")
+        vim.api.nvim_set_current_win(clone)
+        feed("gm")
+        assert_equal(vim.api.nvim_get_current_buf(), third, "the cloned view should keep its newer edit")
       end)
     end,
   },
@@ -3639,23 +4422,12 @@ local jumplist_cases = {
     name = "goto change records a jumplist entry",
     run = function()
       with_fresh_jumplist_tab(function()
-        local cache = require("gitsigns.cache").cache
         reset_case({ "one", "two", "three", "four" }, 1, 0)
-        local bufnr = vim.api.nvim_get_current_buf()
-        cache[bufnr] = {
-          get_hunks = function()
-            return {
-              {
-                added = { start = 2, count = 2 },
-                vend = 3,
-              },
-            }
-          end,
-        }
-        assert_jumplist_push("change", "goto_change", function()
-          helix.goto_change("next")
+        with_stubbed_hunks({ { added = { start = 2, count = 2 } } }, function()
+          assert_jumplist_push("change", "goto_change", function()
+            helix.goto_change("next")
+          end)
         end)
-        cache[bufnr] = nil
       end)
     end,
   },

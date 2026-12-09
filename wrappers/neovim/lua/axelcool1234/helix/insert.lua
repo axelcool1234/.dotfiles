@@ -1,479 +1,404 @@
-local M = {}
 local position = require("axelcool1234.helix.position")
 local range_module = require("axelcool1234.helix.range")
 local selection_module = require("axelcool1234.helix.selection")
-local transaction_module = require("axelcool1234.helix.transaction")
+local transaction = require("axelcool1234.helix.transaction")
 
-local function extmark_pos_1indexed(buffer, namespace, mark_id)
-  local pos = vim.api.nvim_buf_get_extmark_by_id(buffer, namespace, mark_id, {})
-  if #pos == 0 then
-    return nil
+local M = {}
+
+local function empty_line_indent_width(buffer, row)
+  local options = vim.bo[buffer]
+  if options.indentexpr ~= "" then
+    local previous_lnum = vim.v.lnum
+    vim.v.lnum = row
+    local ok, width = pcall(vim.fn.eval, options.indentexpr)
+    vim.v.lnum = previous_lnum
+    width = ok and tonumber(width) or nil
+    if width then
+      return width >= 0 and width or vim.fn.indent(row)
+    end
+  end
+  if options.cindent or options.smartindent then
+    local width = vim.fn.cindent(row)
+    if width >= 0 then
+      return width
+    end
+  end
+  if options.autoindent then
+    local previous = vim.fn.prevnonblank(row - 1)
+    return previous > 0 and vim.fn.indent(previous) or 0
+  end
+  return 0
+end
+
+local function indent_text(buffer, width)
+  width = math.max(width, 0)
+  local options = vim.bo[buffer]
+  if width == 0 or options.expandtab then
+    return (" "):rep(width)
+  end
+  if options.vartabstop == "" then
+    local tabstop = options.tabstop
+    return ("\t"):rep(math.floor(width / tabstop)) .. (" "):rep(width % tabstop)
   end
 
-  local row = pos[1] + 1
-  local line = position.line_text(buffer, row)
-  return { row, position.grapheme_col_from_byte_col0(line, pos[2]) }
+  local tabs, column = 0, 0
+  while column < width do
+    local next_column = column + vim.fn.strdisplaywidth("\t", column)
+    if next_column > width then
+      break
+    end
+    tabs = tabs + 1
+    column = next_column
+  end
+  return ("\t"):rep(tabs) .. (" "):rep(width - column)
 end
 
 function M.new(opts)
   local state = opts.state
   local state_module = opts.state_module
   local insert_preview = opts.insert_preview
-
+  local history = opts.history
+  local finish_key = "<Plug>(HelixFinishInsert)"
+  local native_ns = vim.api.nvim_create_namespace("nvim.multicursor")
+  local insert_ns = vim.api.nvim_create_namespace("axelcool1234-helix-insert")
+  local active
   local insert = {}
-  insert.session_has_edits = false
-  insert.session = nil
-  insert.pending_simple = nil
 
-  local function finish_lifecycle(lifecycle)
-    if lifecycle and lifecycle.on_finish then
-      lifecycle.on_finish()
-    end
-  end
-
-  local function maybe_join_previous_change(lifecycle)
-    if lifecycle and lifecycle.join_previous_change then
-      pcall(vim.cmd, "silent! undojoin")
-    end
-  end
-
-  local function stop_simple_insert(pending)
-    if insert.pending_simple ~= pending then
-      return
-    end
-
-    insert.pending_simple = nil
-    if pending.autocmd_group then
-      pcall(vim.api.nvim_del_augroup_by_id, pending.autocmd_group)
-    end
-    finish_lifecycle(pending.lifecycle)
-  end
-
-  local function apply_ranges(ranges, replacement)
-    if #ranges == 0 then
-      return {}
-    end
-
-    local buffer = vim.api.nvim_get_current_buf()
-    if insert.session_has_edits then
-      pcall(vim.cmd, "silent! undojoin")
-    end
-    local transaction = transaction_module.new(buffer)
-    for _, spec in ipairs(ranges) do
-      local range = range_module.from_byte_range(buffer, spec.start_row, spec.start_col, spec.end_row, spec.end_col)
-      transaction:track_range(range)
-      transaction:replace(range, replacement)
-    end
-    local result = transaction:apply()
-    insert.session_has_edits = true
-    local points = {}
-    for index, spec in ipairs(ranges) do
-      local range = result.ranges[index]
-      if range then
-        points[spec.index] = position.cell_after_boundary(buffer, range:to())
-      elseif spec.fallback then
-        points[spec.index] = spec.fallback
-      end
-    end
-    return points
-  end
-
-  local function create_anchor_marks(anchor_specs, namespace_name)
-    if not anchor_specs then
-      return nil
-    end
-
-    local buffer = vim.api.nvim_get_current_buf()
-    local namespace = vim.api.nvim_create_namespace(namespace_name)
-    local marks = {}
-
-    for index, spec in ipairs(anchor_specs) do
-      if spec and spec.pos then
-        local line = position.line_text(buffer, spec.pos[1])
-        marks[index] = vim.api.nvim_buf_set_extmark(buffer, namespace, spec.pos[1] - 1, position.byte_col0_from_grapheme_col(line, spec.pos[2]), {
-          right_gravity = transaction_module.affinity_gravity[spec.affinity or "before"],
-        })
-      end
-    end
-
-    return {
-      buffer = buffer,
-      namespace = namespace,
-      marks = marks,
-    }
-  end
-
-  local function create_point_marks(points, namespace_name, affinity)
-    local buffer = vim.api.nvim_get_current_buf()
-    local namespace = vim.api.nvim_create_namespace(namespace_name)
-    local marks = {}
-
-    for index, point in ipairs(points) do
-      local line = position.line_text(buffer, point[1])
-      marks[index] = vim.api.nvim_buf_set_extmark(buffer, namespace, point[1] - 1, position.byte_col0_from_grapheme_col(line, point[2]), {
-        right_gravity = transaction_module.affinity_gravity[affinity or "before"],
-      })
-    end
-
-    return {
-      buffer = buffer,
-      namespace = namespace,
-      marks = marks,
-    }
-  end
-
-  local function mark_positions(mark_state)
-    if not mark_state then
-      return {}
-    end
-
-    local positions = {}
-    for index, mark_id in pairs(mark_state.marks) do
-      positions[index] = extmark_pos_1indexed(mark_state.buffer, mark_state.namespace, mark_id)
-    end
-
-    return positions
-  end
-
-  local function clear_mark_state(mark_state)
-    if mark_state then
-      vim.api.nvim_buf_clear_namespace(mark_state.buffer, mark_state.namespace, 0, -1)
-    end
-  end
-
-  local function cursor_points(entries)
-    local points = {}
-
-    for index, entry in ipairs(entries) do
-      points[index] = entry:cursor()
-    end
-
-    return points
-  end
-
-  local function preview_ranges(points, anchor_state, end_anchor_state, selection_config)
-    local entries = insert_preview.build_live(points, mark_positions(anchor_state), mark_positions(end_anchor_state), selection_config)
-    for index, entry in ipairs(entries) do
-      local point = points[index]
-      if point and not vim.deep_equal(point, entry:cursor()) then
-        entry.visual_cursor = vim.deepcopy(point)
-      end
-    end
-    return entries
-  end
-
-  local function publish_preview(buffer, ranges, primary_index, config)
-    state.set_preview_selection(selection_module.new(buffer, ranges, primary_index), config)
-  end
-
-  local function session_cursor_points(session)
-    local points = mark_positions(session.end_state)
-    if session.active and vim.api.nvim_get_current_buf() == session.buffer then
-      points[session.primary_index] = state_module.current_pos_1indexed()
-    end
-
-    if not session.active and session.selection_config.exit_cursor_left then
-      for index, point in ipairs(points) do
-        if point then
-          points[index] = position.prev_pos(session.buffer, point)
-        end
-      end
-    end
-
-    return points
-  end
-
-  local function text_between_points(buffer, start_pos, end_pos)
-    if not start_pos or not end_pos then
-      return {}
-    end
-
-    local start_row, start_col = position.byte_before_cell(buffer, start_pos)
-    local end_row, end_col = position.byte_before_cell(buffer, end_pos)
-
-    if end_row < start_row or (end_row == start_row and end_col < start_col) then
-      return {}
-    end
-
-    return vim.api.nvim_buf_get_text(buffer, start_row, start_col, end_row, end_col, {})
-  end
-
-  local function session_text_lines(session)
-    local start_points = mark_positions(session.start_state)
-    local end_points = mark_positions(session.end_state)
-    return text_between_points(session.buffer, start_points[session.primary_index], end_points[session.primary_index])
-  end
-
-  local function secondary_ranges(session)
-    local ranges = {}
-    local start_points = mark_positions(session.start_state)
-    local end_points = mark_positions(session.end_state)
-
-    for index = 1, #start_points do
-      if index ~= session.primary_index then
-        local start_pos = start_points[index]
-        local end_pos = end_points[index]
-        if start_pos and end_pos then
-          local start_row, start_col = position.byte_before_cell(session.buffer, start_pos)
-          local end_row, end_col = position.byte_before_cell(session.buffer, end_pos)
-          ranges[#ranges + 1] = {
-            index = index,
-            start_row = start_row,
-            start_col = start_col,
-            end_row = end_row,
-            end_col = end_col,
-            fallback = end_pos,
-          }
-        end
-      end
-    end
-
-    return ranges
-  end
-
-  local function refresh_session_preview(session)
-    if not session.active or vim.api.nvim_get_current_buf() ~= session.buffer then
-      return
-    end
-
-    local points = session_cursor_points(session)
-    publish_preview(session.buffer, preview_ranges(points, session.anchor_state, session.end_anchor_state, session.selection_config), session.primary_index, { keep_cursor = true, sync_history = false })
-
-    pcall(vim.api.nvim__redraw, {
-      buf = session.buffer,
-      valid = true,
-      cursor = true,
-      flush = true,
+  local function track_cell(buffer, cell, affinity)
+    local row, col = position.boundary_to_extmark(buffer, position.boundary_before_cell(buffer, cell))
+    return vim.api.nvim_buf_set_extmark(buffer, insert_ns, row, col, {
+      right_gravity = transaction.affinity_gravity[affinity],
     })
   end
 
-  local function backspace_ranges(session)
+  local function track_anchors(buffer, specs)
+    local marks = {}
+    for index, spec in pairs(specs or {}) do
+      marks[index] = track_cell(buffer, spec.pos, spec.affinity or "before")
+    end
+    return marks
+  end
+
+  local function tracked_cells(buffer, marks)
+    local cells = {}
+    for index, id in pairs(marks or {}) do
+      local row, col = unpack(vim.api.nvim_buf_get_extmark_by_id(buffer, insert_ns, id, {}))
+      if row then
+        cells[index] = position.cell_after_boundary(buffer, position.boundary_from_byte(buffer, row, col))
+      end
+    end
+    return cells
+  end
+
+  local function publish_selection(session, points, inserting)
     local buffer = session.buffer
-    local points = session_cursor_points(session)
-    local ranges = {}
+    local ranges = insert_preview.build_live(buffer, points, tracked_cells(buffer, session.starts), tracked_cells(buffer, session.ends), session.selection)
+    for index, entry in ipairs(ranges) do
+      local point = points[index]
+      if point and not position.cells_equal(point, entry:cursor()) then
+        entry.visual_cursor = point
+      end
+    end
+    state.set_preview_selection(selection_module.new(buffer, ranges, session.primary), {
+      keep_cursor = true,
+      sync_history = false,
+      native_cursors = inserting and session.multicursor,
+    })
+  end
 
+  local function place_cursors(session, points)
+    local buffer = session.buffer
+    session.has_external_cursors = #vim.api.nvim_buf_get_extmarks(buffer, native_ns, 0, -1, { limit = 1 }) > 0
+    session.cursors = {}
     for index, point in ipairs(points) do
-      local prev = position.prev_pos(buffer, point)
-      if prev[1] ~= point[1] or prev[2] ~= point[2] then
-        local start_row, start_col = position.byte_before_cell(buffer, prev)
-        local end_row, end_col = position.byte_before_cell(buffer, point)
-        ranges[#ranges + 1] = {
-          index = index,
-          start_row = start_row,
-          start_col = start_col,
-          end_row = end_row,
-          end_col = end_col,
-          fallback = prev,
-        }
+      if index ~= session.primary then
+        local row, col = position.byte_before_cell(buffer, point)
+        session.cursors[#session.cursors + 1] = vim.api.nvim_buf_set_extmark(buffer, native_ns, row, col, {})
+      end
+    end
+  end
+
+  local function clear_cursors(session)
+    if session.has_external_cursors then
+      for _, id in ipairs(session.cursors) do
+        vim.api.nvim_buf_del_extmark(session.buffer, native_ns, id)
+      end
+    else
+      vim.api.nvim_buf_clear_namespace(session.buffer, native_ns, 0, -1)
+    end
+  end
+
+  local function opened_line_points(session)
+    local buffer = session.buffer
+    local points = { state_module.current_pos_1indexed() }
+    for _, id in ipairs(session.cursors) do
+      local row, col = unpack(vim.api.nvim_buf_get_extmark_by_id(buffer, native_ns, id, {}))
+      if row then
+        points[#points + 1] = position.cell_after_boundary(buffer, position.boundary_from_byte(buffer, row, col))
+      end
+    end
+    table.sort(points, function(left, right)
+      return position.compare_cells(left, right) < 0
+    end)
+    -- Multiple cursors can open lines from the same source line. Preserve
+    -- the primary's original document order even when native replay swaps it.
+    session.primary = math.min(session.primary, #points)
+    return points
+  end
+
+  local function finish(session)
+    if active ~= session then
+      return
+    end
+    active = nil
+    vim.api.nvim_del_augroup_by_id(session.group)
+    local buffer = session.buffer
+    if not vim.api.nvim_buf_is_valid(buffer) then
+      state.exit_insert_mode()
+      return
+    end
+
+    vim.keymap.del("n", finish_key, { buffer = buffer })
+    local current = vim.api.nvim_get_current_buf() == buffer
+    local points
+    if current and session.command and session.multicursor then
+      points = opened_line_points(session)
+    elseif current and session.points then
+      points = tracked_cells(buffer, session.points)
+    end
+    if session.multicursor then
+      clear_cursors(session)
+    end
+    local temporary = session.temporary_eof
+    if current and temporary and not vim.bo[buffer].endofline and position.line_count(buffer) == temporary.row
+      and position.line_text(buffer, temporary.row) == ""
+    then
+      -- An untouched empty EOF line can return to its logical representation.
+      local unchanged = vim.api.nvim_buf_get_changedtick(buffer) == temporary.untouched_tick
+      local joined = pcall(vim.cmd, "silent undojoin")
+      local seq = vim.fn.changenr()
+      vim.api.nvim_buf_set_lines(buffer, temporary.row - 1, temporary.row, true, {})
+      vim.bo[buffer].endofline = true
+      if unchanged and joined and seq ~= temporary.before_seq and vim.fn.changenr() == seq and vim.fn.mode() == "n" then
+        -- Both structural changes are in one step with no net text changes.
+        vim.cmd.undo({ mods = { silent = true } })
+      end
+      if unchanged and not temporary.was_modified then
+        vim.bo[buffer].modified = false
       end
     end
 
-    return ranges
-  end
-
-  local function sync_session_text(session)
-    if not session.active or vim.api.nvim_get_current_buf() ~= session.buffer then
-      return
-    end
-
-    session.applying = true
-
-    local primary_lines = session_text_lines(session)
-    if not vim.deep_equal(session.synced_lines, primary_lines) then
-      local ranges = secondary_ranges(session)
-      if #ranges > 0 then
-        insert.session_has_edits = true
-        apply_ranges(ranges, primary_lines)
+    if points and points[session.primary] then
+      if session.selection.exit_cursor_left then
+        for index, point in ipairs(points) do
+          points[index] = position.prev_pos(buffer, point)
+        end
       end
-      session.synced_lines = vim.deepcopy(primary_lines)
+      publish_selection(session, points, false)
+      state_module.move_cursor_to_pos(points[session.primary])
     end
 
-    refresh_session_preview(session)
-    session.applying = false
-  end
-
-  local function apply_session_backspace(session)
-    if insert.session ~= session or not session.active or vim.api.nvim_get_current_buf() ~= session.buffer then
-      return
+    vim.api.nvim_buf_clear_namespace(buffer, insert_ns, 0, -1)
+    if session.lifecycle.on_finish then
+      session.lifecycle.on_finish()
     end
-
-    -- Queued insert keys can reach Backspace before TextChangedI runs.
-    sync_session_text(session)
-    local ranges = backspace_ranges(session)
-    if #ranges == 0 then
-      return
-    end
-
-    session.applying = true
-    local points = apply_ranges(ranges, {})
-    if points[session.primary_index] then
-      state_module.move_cursor_to_pos(points[session.primary_index])
-    end
-    session.synced_lines = vim.deepcopy(session_text_lines(session))
-    refresh_session_preview(session)
-    session.applying = false
-  end
-
-  local function stop_session()
-    local session = insert.session
-    if not session then
-      return
-    end
-
-    sync_session_text(session)
-
-    insert.session = nil
-    session.active = false
-
-    local final_points = session_cursor_points(session)
-    if #final_points > 0 then
-      publish_preview(session.buffer, preview_ranges(final_points, session.anchor_state, session.end_anchor_state, session.selection_config), session.primary_index, { keep_cursor = true, sync_history = false })
-      state_module.move_cursor_to_pos(final_points[session.primary_index])
-    end
-
-    finish_lifecycle(session.lifecycle)
-
-    if session.autocmd_group then
-      pcall(vim.api.nvim_del_augroup_by_id, session.autocmd_group)
-    end
-
-    if session.buffer and vim.api.nvim_buf_is_valid(session.buffer) then
-      for _, lhs in ipairs(session.insert_keymaps or {}) do
-        pcall(vim.keymap.del, "i", lhs, { buffer = session.buffer })
-      end
-    end
-
-    clear_mark_state(session.anchor_state)
-    clear_mark_state(session.end_anchor_state)
-    clear_mark_state(session.start_state)
-    clear_mark_state(session.end_state)
-    state.exit_insert_mode({ consume_escape_once = true })
+    state.exit_insert_mode({ consume_escape_once = points ~= nil })
   end
 
   function insert.start(selection, config)
     config = config or {}
-    local selection_config = config.selection or {}
-    local lifecycle = config.lifecycle or {}
+    if active then
+      finish(active)
+    end
+
     state.exit_extend_mode()
-    local active = selection:copy()
-    local active_entries = active.ranges
-    local primary_index = active.primary_index
-
-    if insert.pending_simple then
-      stop_simple_insert(insert.pending_simple)
-    end
-
-    -- The native single-cursor path lets Escape retreat one cell. Commands
-    -- whose normal-mode cursor remains at the insertion boundary use the
-    -- extmark-backed session even when there is only one cursor.
-    if active:len() <= 1 and not selection_config.selection_anchors and config.track_endpoint ~= true then
-      -- A collapsed Helix preview has no highlight, but it is still the source
-      -- of truth for later motions.  Do not carry that invisible pre-insert
-      -- position through a plain, single-cursor insert session.
-      if state.preview_active() then
-        state.clear_preview()
-      end
-
-      if active:primary() then
-        state_module.move_cursor_to_pos(active:primary():cursor())
-      end
-
-      if lifecycle.on_finish then
-        local pending = {
-          buffer = vim.api.nvim_get_current_buf(),
-          lifecycle = lifecycle,
-        }
-        pending.autocmd_group = vim.api.nvim_create_augroup("axelcool1234-helix-simple-insert", { clear = false })
-        insert.pending_simple = pending
-
-        vim.api.nvim_create_autocmd("InsertLeave", {
-          group = pending.autocmd_group,
-          buffer = pending.buffer,
-          callback = function()
-            stop_simple_insert(pending)
-          end,
-        })
-        vim.api.nvim_create_autocmd("BufLeave", {
-          group = pending.autocmd_group,
-          buffer = pending.buffer,
-          callback = function()
-            stop_simple_insert(pending)
-          end,
-        })
-      end
-
-      maybe_join_previous_change(lifecycle)
-      vim.cmd("startinsert")
-      return
-    end
-
-    insert.session_has_edits = false
-    state.enter_insert_mode()
-    if active:primary() then
-      state_module.move_cursor_to_pos(active:primary():cursor())
-    end
-
+    local buffer = selection.buffer
     local session = {
-      active = true,
-      applying = false,
-      buffer = vim.api.nvim_get_current_buf(),
-      primary_index = primary_index,
-      selection_config = selection_config,
-      lifecycle = lifecycle,
-      synced_lines = {},
-      anchor_state = create_anchor_marks(selection_config.selection_anchors, "axelcool1234-helix-insert-anchor-start"),
-      end_anchor_state = create_anchor_marks(selection_config.selection_ends, "axelcool1234-helix-insert-anchor-end"),
-      start_state = create_point_marks(cursor_points(active_entries), "axelcool1234-helix-insert-cursor-start", "before"),
-      end_state = create_point_marks(cursor_points(active_entries), "axelcool1234-helix-insert-cursor-end", "after"),
+      buffer = buffer,
+      group = vim.api.nvim_create_augroup("axelcool1234-helix-insert", { clear = true }),
+      lifecycle = config.lifecycle or {},
+      selection = config.selection or {},
+      command = config.command,
+      temporary_eof = config.temporary_eof,
+      primary = selection.primary_index,
+      multicursor = selection:len() > 1,
     }
-    insert.session = session
-    session.insert_keymaps = { "<BS>", "<C-h>" }
+    active = session
 
-    publish_preview(session.buffer, preview_ranges(cursor_points(active_entries), session.anchor_state, session.end_anchor_state, selection_config), primary_index, { keep_cursor = true, sync_history = false })
-    if active:primary() then
-      state_module.move_cursor_to_pos(active:primary():cursor())
+    local points = vim.tbl_map(function(range)
+      return range:cursor()
+    end, selection.ranges)
+    local last_line = position.line_count(buffer)
+    local join_previous_change = session.lifecycle.join_previous_change
+    if session.command == "O" and points[#points][1] > last_line then
+      if session.multicursor then
+        -- Represent the logical row after the final LF as a physical empty
+        -- line so native O can open above it as part of the same undo.
+        vim.api.nvim_buf_set_lines(buffer, last_line, last_line, false, { "" })
+        vim.bo[buffer].endofline = false
+        join_previous_change = true
+      else
+        session.command = "o"
+      end
+    end
+    state_module.move_cursor_to_pos(points[session.primary])
+    if session.multicursor then
+      place_cursors(session, points)
+    end
+    if session.command then
+      state.clear_preview()
+      state.enter_insert_mode()
+    elseif session.multicursor or session.selection.selection_anchors or config.track_endpoint then
+      state.enter_insert_mode()
+      session.points = {}
+      for index, point in ipairs(points) do
+        session.points[index] = track_cell(buffer, point, "after")
+      end
+      session.starts = track_anchors(buffer, session.selection.selection_anchors)
+      session.ends = track_anchors(buffer, session.selection.selection_ends)
+      -- The highlights track text through extmark gravity. Neovim updates the
+      -- native cursors and mirrors text without rebuilding the preview in Lua.
+      publish_selection(session, points, true)
+    elseif state.preview_active() then
+      state.clear_preview()
     end
 
-    for _, lhs in ipairs(session.insert_keymaps) do
-      vim.keymap.set("i", lhs, function()
-        apply_session_backspace(session)
-      end, {
-        buffer = session.buffer,
-        noremap = true,
-        silent = true,
-      })
-    end
-
-    session.autocmd_group = vim.api.nvim_create_augroup("axelcool1234-helix-insert-session", { clear = false })
-    vim.api.nvim_create_autocmd("TextChangedI", {
-      group = session.autocmd_group,
-      buffer = session.buffer,
+    vim.keymap.set("n", finish_key, function()
+      finish(session)
+    end, { buffer = buffer, nowait = true })
+    vim.api.nvim_create_autocmd("ModeChanged", {
+      group = session.group,
+      pattern = "i*:n",
       callback = function()
-        if insert.session ~= session or not session.active or session.applying then
-          return
+        if vim.api.nvim_get_current_buf() == buffer then
+          -- The core commits the native cascade after the mode change.
+          -- Restore the Helix selections before the next Normal-mode key.
+          session.finish_queued = true
+          vim.api.nvim_feedkeys(vim.keycode(finish_key), "mi", false)
         end
-
-        sync_session_text(session)
-      end,
-    })
-    vim.api.nvim_create_autocmd("InsertLeave", {
-      group = session.autocmd_group,
-      buffer = session.buffer,
-      callback = function()
-        stop_session()
       end,
     })
     vim.api.nvim_create_autocmd("BufLeave", {
-      group = session.autocmd_group,
-      buffer = session.buffer,
+      group = session.group,
+      buffer = buffer,
       callback = function()
-        stop_session()
+        finish(session)
       end,
     })
+    if not session.multicursor then
+      vim.api.nvim_create_autocmd("InsertLeave", {
+        group = session.group,
+        buffer = buffer,
+        callback = function()
+          if not session.finish_queued and vim.fn.mode(1) == "n" then
+            finish(session)
+          end
+        end,
+      })
+    end
+    if join_previous_change then
+      pcall(vim.cmd, "silent! undojoin")
+    end
+    if session.multicursor or session.command then
+      -- A typed Insert entry starts the cascade even inside feedkeys().
+      -- During recording, the original typed mapping supplies that context.
+      vim.api.nvim_feedkeys(session.command or "i", vim.fn.reg_recording() == "" and "nit" or "ni", false)
+    else
+      vim.cmd.startinsert()
+    end
+  end
 
-    refresh_session_preview(session)
-    maybe_join_previous_change(lifecycle)
-    vim.cmd("startinsert")
+  function insert.at_line_boundary(edge)
+    local preview = state.preview_selection()
+    local source = preview or state.current_selection()
+    local buffer = source.buffer
+    local last_row = position.line_count(buffer)
+    local targets, by_row, snapshot_entries = {}, {}, {}
+    local primary
+    local edit
+    local temporary_eof
+    local changed_text = false
+    for index, entry in ipairs(source.ranges) do
+      local row = entry:cursor_row()
+      local target = by_row[row]
+      if not target then
+        local line = position.line_text(buffer, row)
+        local column, indent
+        if line == "" then
+          indent = indent_text(buffer, empty_line_indent_width(buffer, row))
+          column = 1
+        elseif edge == "start" then
+          local byte = vim.fn.match(line, [[\S]])
+          column = byte < 0 and 1 or position.grapheme_col_from_byte_col0(line, byte)
+        else
+          column = position.grapheme_count(line) + 1
+        end
+
+        local snapshot = range_module.cursor_cell(buffer, { row, column })
+        snapshot.goal_display_col = position.display_col_from_grapheme_col(line, column)
+        target = #targets + 1
+        by_row[row] = target
+        snapshot_entries[target] = snapshot
+        targets[target] = { row, column + (indent and #indent or 0) }
+        if row > last_row or (indent and indent ~= "") then
+          edit = edit or transaction.new(buffer)
+          local text = indent
+          if row > last_row and text == "" then
+            temporary_eof = { row = row, was_modified = vim.bo[buffer].modified, before_seq = vim.fn.changenr() }
+            text = "\n"
+          else
+            changed_text = true
+          end
+          edit:insert(position.boundary(row, 0), text)
+        end
+      end
+      if index == source.primary_index then
+        primary = target
+      end
+    end
+
+    local snapshot = selection_module.new(buffer, snapshot_entries, primary)
+    local change = history.undo_scope(snapshot)
+    if preview then
+      state.clear_preview({ keep_extend_mode = true })
+    end
+    local selection = snapshot
+    if edit then
+      edit:apply()
+      if temporary_eof then
+        -- The existing final newline is now the separator before the new row.
+        vim.bo[buffer].endofline = false
+        if not changed_text then
+          temporary_eof.untouched_tick = vim.api.nvim_buf_get_changedtick(buffer)
+        end
+      end
+      local entries = vim.tbl_map(function(point)
+        return range_module.cursor_cell(buffer, point)
+      end, targets)
+      selection = selection_module.new(buffer, entries, primary)
+    end
+    insert.start(selection, {
+      lifecycle = change.lifecycle(edit ~= nil),
+      track_endpoint = true,
+      temporary_eof = temporary_eof,
+    })
+  end
+
+  function insert.at_selection_edge(edge)
+    local selection, snapshot, config = insert_preview.plan(state.current_selection(), edge)
+    insert.start(selection, {
+      selection = config,
+      lifecycle = history.undo_scope(snapshot).lifecycle(false),
+      track_endpoint = edge == "start",
+    })
+  end
+
+  function insert.open_line(command)
+    local selection = state.current_selection()
+    insert.start(selection, {
+      command = command,
+      lifecycle = history.undo_scope(selection).lifecycle(false),
+    })
   end
 
   return insert

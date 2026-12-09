@@ -78,6 +78,9 @@ Neovim, Helix, or other terminal-environment changes, open a fresh Kitty OS
 window with `Mod+T`. Existing processes keep using the generation they started
 with. Kernel, initrd, and driver changes may still need a reboot.
 
+The [Neovim maintenance guide](wrappers/neovim/README.md) covers the native
+multicursor migration, local plugin patches, and latency benchmarks.
+
 ## Fonts
 
 The files in `fonts/` define font variants, face names, and OpenType feature sets.

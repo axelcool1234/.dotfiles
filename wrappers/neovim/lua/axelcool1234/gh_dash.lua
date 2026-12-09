@@ -38,7 +38,7 @@ end
 local function write_override_config()
   local script = helper_script_path()
   local path = config_override_path()
-  vim.fn.mkdir(vim.fs.dirname(path), "p")
+  vim.fs.mkdir(vim.fs.dirname(path), { parents = true })
   local lines = {
     "keybindings:",
     "  prs:",
@@ -168,7 +168,8 @@ local function start_job()
     return true
   end
 
-  state.job = vim.fn.termopen(state.cmd, {
+  state.job = vim.fn.jobstart(state.cmd, {
+    term = true,
     cwd = vim.uv.cwd(),
     env = {
       GH_DASH_CONFIG = write_override_config(),

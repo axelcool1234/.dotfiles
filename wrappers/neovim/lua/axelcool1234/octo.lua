@@ -1,4 +1,53 @@
 local M = {}
+local plugin
+local plugin_config
+local bootstrap_group
+
+local function load()
+  if not plugin then
+    local octo = require("octo")
+    octo.setup(plugin_config)
+    plugin = octo
+    if bootstrap_group then
+      vim.api.nvim_del_augroup_by_id(bootstrap_group)
+      bootstrap_group = nil
+    end
+  end
+  return plugin
+end
+
+function M.setup(config)
+  plugin_config = config
+  if plugin then
+    plugin.setup(config)
+    return
+  end
+  bootstrap_group = vim.api.nvim_create_augroup("AxelOctoBootstrap", { clear = true })
+  vim.api.nvim_create_user_command("Octo", function(opts)
+    load()
+    local range
+    if opts.range == 1 then
+      range = { opts.line1 }
+    elseif opts.range == 2 then
+      range = { opts.line1, opts.line2 }
+    end
+    vim.cmd.Octo({ args = opts.fargs, range = range, mods = opts.smods })
+  end, {
+    nargs = "*",
+    range = true,
+    complete = function(...)
+      load()
+      return require("octo.completion").octo_command_complete(...)
+    end,
+  })
+  vim.api.nvim_create_autocmd("BufReadCmd", {
+    group = bootstrap_group,
+    pattern = "octo://*",
+    callback = function(args)
+      load().load_buffer({ bufnr = args.buf })
+    end,
+  })
+end
 
 local function matches_context(context, kind)
   if context == nil then
@@ -35,13 +84,12 @@ local function octo_buffer(bufnr)
   return type(buffers) == "table" and buffers[bufnr] or nil
 end
 
-local function contextual_kind(utils, bufnr)
-  if utils.in_diff_window(bufnr) then
+local function contextual_kind(bufnr, name)
+  if vim.b[bufnr].octo_diff_props then
     return "octo.review_diff"
   end
 
-  local name = vim.api.nvim_buf_get_name(bufnr)
-  if vim.startswith(vim.fn.fnamemodify(name, ":t"), "OctoChangedFiles-") then
+  if vim.startswith(vim.fs.basename(name), "OctoChangedFiles-") then
     return "octo.file_panel"
   end
 
@@ -151,13 +199,14 @@ function M.goto_previous_thread()
 end
 
 function M.search_current_repo()
+  load()
   require("octo.utils").create_base_search_command({
     include_current_repo = true,
   })
 end
 
 function M.setup_buffer_mappings(keys)
-  local utils = require("octo.utils")
+  local pending = {}
 
   local function apply(bufnr, kind)
     if vim.b[bufnr].axelcool1234_octo_mapping_kind == kind then
@@ -171,19 +220,24 @@ function M.setup_buffer_mappings(keys)
   end
 
   local function schedule_apply(bufnr, attempt)
-    attempt = attempt or 1
-    if not vim.api.nvim_buf_is_valid(bufnr) then
+    if not package.loaded.octo or not vim.api.nvim_buf_is_valid(bufnr) then
       return
     end
 
-    local kind = contextual_kind(utils, bufnr)
+    local name = vim.api.nvim_buf_get_name(bufnr)
+    local kind = contextual_kind(bufnr, name)
     if kind then
       apply(bufnr, kind)
       return
     end
 
-    if attempt < 20 then
+    attempt = attempt or 1
+    if attempt < 20 and not pending[bufnr]
+      and (vim.startswith(name, "octo://") or vim.bo[bufnr].filetype == "octo")
+    then
+      pending[bufnr] = true
       vim.defer_fn(function()
+        pending[bufnr] = nil
         schedule_apply(bufnr, attempt + 1)
       end, 50)
     end

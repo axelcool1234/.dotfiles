@@ -2,7 +2,13 @@ local position = require("axelcool1234.helix.position")
 
 local M = {}
 
+local native_cursors = vim.api.nvim_create_namespace("nvim.multicursor")
+
 function M.finish()
+  if #vim.api.nvim_buf_get_extmarks(0, native_cursors, 0, -1, { limit = 1 }) > 0 then
+    vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nxt", false)
+    return
+  end
   vim.api.nvim_exec_autocmds("InsertLeave", {
     buffer = vim.api.nvim_get_current_buf(),
     modeline = false,

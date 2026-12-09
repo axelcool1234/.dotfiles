@@ -1,108 +1,190 @@
 local position = require("axelcool1234.helix.position")
 local range_module = require("axelcool1234.helix.range")
+local regex_match = require("axelcool1234.helix.regex_match")
+local selection_module = require("axelcool1234.helix.selection")
 
 local M = {}
-
--- Vim's string matcher treats embedded newlines as ordinary characters. Give
--- the very-magic patterns used by the Helix commands buffer-style anchors and
--- dots, without rewriting escaped literals or characters inside a class.
-local function multiline_pattern(pattern)
-  local parts, in_class, class_start = {}, false, false
-  local magic = "v"
-  local index = 1
-  while index <= #pattern do
-    local char = pattern:sub(index, index)
-    local next_char = pattern:sub(index + 1, index + 1)
-    if char == "\\" then
-      parts[#parts + 1] = pattern:sub(index, index + 1)
-      if not in_class and next_char:match("^[vVmM]$") then magic = next_char end
-      index = index + 2
-    elseif in_class then
-      -- POSIX character classes contain their own closing bracket.
-      if char == "[" and (next_char == ":" or next_char == "." or next_char == "=") then
-        local finish = pattern:find(next_char .. "]", index + 2, true)
-        if finish then
-          parts[#parts + 1] = pattern:sub(index, finish + 1)
-          index = finish + 2
-        else
-          parts[#parts + 1] = char
-          index = index + 1
-        end
-      else
-        parts[#parts + 1] = char
-        if char == "]" and not class_start then in_class = false end
-        if char ~= "^" or not class_start then class_start = false end
-        index = index + 1
-      end
+function M.compile(pattern)
+  local compiled = pattern
+  if vim.o.ignorecase then
+    if vim.o.smartcase and pattern:find("[A-Z]") then
+      compiled = "\\C" .. compiled
     else
-      if magic == "v" and char == "[" then
-        in_class, class_start = true, true
-      end
-      local replacement = magic == "v" and ({
-        ["^"] = "%(^|\\n)@<=",
-        ["$"] = "%($|\\n)@=",
-        ["."] = "[^\\n]",
-      })[char] or nil
-      parts[#parts + 1] = replacement or char
-      index = index + 1
+      compiled = "\\c" .. compiled
     end
   end
-  return table.concat(parts)
+  compiled = "\\v" .. compiled
+
+  return compiled
 end
 
-function M.matches(buffer, entry, compiled)
-  local from, to = entry:from(), entry:to()
-  -- Keep complete edge lines so anchors and word boundaries see their actual
-  -- context. The ending column assertion bounds consuming matches, allowing
-  -- greedy patterns to backtrack at the selection's exclusive end.
-  local lines = vim.api.nvim_buf_get_lines(buffer, from.row - 1, to.row, false)
-  if to.row > position.line_count(buffer) then
-    -- The boundary after the final LF is on a logical empty row.
-    lines[#lines + 1] = ""
-  end
-  local offsets, offset = {}, 0
-  for index, line in ipairs(lines) do
-    offsets[index] = offset
-    offset = offset + #line + 1
-  end
-  local text = table.concat(lines, "\n")
-  local first_byte = position.byte_col0_from_grapheme_col(lines[1], from.col + 1)
-  local last_byte = offsets[#lines] + position.byte_col0_from_grapheme_col(lines[#lines], to.col + 1)
-  local pattern = "\\v%(" .. multiline_pattern(compiled) .. "\\v)%<" .. (last_byte + 2) .. "c"
+function M.validate(pattern)
+  local compiled = M.compile(pattern)
+  vim.regex(compiled)
+  return compiled
+end
 
-  local function byte_position(byte)
-    local low, high = 1, #lines
-    while low < high do
-      local middle = math.floor((low + high + 1) / 2)
-      if offsets[middle] <= byte then low = middle else high = middle - 1 end
-    end
-    return from.row + low - 2, byte - offsets[low]
+function M.prompt(prompt)
+  local pattern = vim.fn.input(prompt .. ": ")
+  if pattern == "" then
+    return nil
   end
 
-  local matches, cursor, previous_end = {}, first_byte, nil
-  while cursor <= last_byte do
-    -- The explicit count preserves ^ and word-boundary context when start > 0.
-    local match = vim.fn.matchstrpos(text, pattern, cursor, 1)
-    local start_byte, end_byte = match[2], match[3]
-    if start_byte < 0 or start_byte > last_byte then break end
-    -- Like Helix's regex iterator, suppress an empty match immediately after
-    -- a consuming match at the same boundary.
-    if end_byte > start_byte or start_byte ~= previous_end then
-      local start_row, start_col = byte_position(start_byte)
-      local end_row, end_col = byte_position(end_byte)
-      matches[#matches + 1] = range_module.from_byte_range(buffer, start_row, start_col, end_row, end_col)
-      previous_end = end_byte
+  local ok, err = pcall(M.validate, pattern)
+  if not ok then
+    vim.notify(err, vim.log.levels.ERROR)
+    return nil
+  end
+
+  return pattern
+end
+
+function M.filter(source, pattern, keep)
+  local patterns = regex_match.prepare(M.compile(pattern), pattern)
+  return source:filter(function(entry)
+    return regex_match.has_match(source.buffer, entry, patterns) == keep
+  end)
+end
+
+function M.select(source, pattern)
+  local patterns = regex_match.prepare(M.compile(pattern), pattern)
+  local entries = {}
+  for _, entry in ipairs(source.ranges) do
+    local finish = entry:to()
+    for _, match in ipairs(regex_match.matches(source.buffer, entry, patterns)) do
+      -- An empty match at the exclusive end lies outside the source.
+      if not (match:is_empty() and position.boundaries_equal(match:from(), finish)) then
+        entries[#entries + 1] = match
+      end
     end
-    if end_byte > start_byte then
-      cursor = end_byte
+  end
+  if #entries > 0 then
+    return selection_module.new(source.buffer, entries)
+  end
+end
+
+function M.split(source, pattern)
+  local patterns = regex_match.prepare(M.compile(pattern), pattern)
+  local buffer = source.buffer
+  local entries = {}
+  local primary
+  for index, entry in ipairs(source.ranges) do
+    local first_piece = #entries + 1
+    local delimiters = not entry:is_empty() and regex_match.matches(buffer, entry, patterns) or {}
+    if #delimiters == 0 then
+      entries[first_piece] = entry
     else
-      -- Advance by a whole grapheme, never into the middle of UTF-8 text.
-      local col = position.grapheme_col_from_byte_col0(text, start_byte)
-      cursor = position.byte_col0_from_grapheme_col(text, col + 1)
-      if cursor <= start_byte then break end
+      local cursor, finish = entry:from(), entry:to()
+      local backward = entry:direction() < 0
+      local function append(from, to)
+        local piece
+        if position.boundaries_equal(from, to) then
+          piece = range_module.empty(buffer, from)
+        elseif backward then
+          piece = range_module.from_boundaries(buffer, to, from)
+        else
+          piece = range_module.from_boundaries(buffer, from, to)
+        end
+        entries[#entries + 1] = piece
+      end
+
+      for _, delimiter in ipairs(delimiters) do
+        local start = delimiter:from()
+        if not delimiter:is_empty() or not position.boundaries_equal(cursor, start) then
+          append(cursor, start)
+        end
+        cursor = delimiter:to()
+      end
+      if position.compare_boundaries(cursor, finish) < 0 then
+        append(cursor, finish)
+      end
+    end
+    if index == source.primary_index then
+      primary = entries[first_piece]
     end
   end
-  return matches
+  if #entries > 0 then
+    return selection_module.new(buffer, entries, 1, primary)
+  end
+end
+
+local function echo_selection_message(message)
+  vim.api.nvim_echo({ { message, "WarningMsg" } }, false, {})
+end
+
+function M.new(opts)
+  local state, registers, search = opts.state, opts.registers, opts.search
+  local commands = {}
+
+  function commands.filter(keep_matches)
+    local before = opts.capture()
+    local pattern = M.prompt(keep_matches and "keep" or "remove")
+    local source = pattern and state.preview_selection()
+    if not source then
+      return
+    end
+
+    opts.push_snapshot(before, keep_matches and "keep-selections" or "remove-selections")
+    local kept = M.filter(source, pattern, keep_matches)
+    if not kept then
+      echo_selection_message("no selections remaining")
+      return
+    end
+
+    state.set_preview_selection(kept)
+  end
+
+  function commands.select(pattern)
+    local prompted = pattern == nil
+    local before = prompted and opts.capture() or nil
+    local register_name = search.resolve_register("/")
+    pattern = pattern or M.prompt("select")
+    if not pattern or not search.set_register(register_name, pattern) then
+      return
+    end
+
+    if prompted then
+      opts.push_snapshot(before, "select-regex")
+    end
+    local source = state.preview_selection()
+    if not source then
+      local buffer = vim.api.nvim_get_current_buf()
+      source = selection_module.single(buffer, range_module.full_lines(buffer, 1, position.line_count(buffer)))
+    end
+
+    local matches = M.select(source, pattern)
+    if not matches then
+      echo_selection_message("nothing selected")
+      return
+    end
+
+    state.set_preview_selection(matches)
+    state.exit_extend_mode()
+  end
+
+  function commands.split(pattern)
+    local prompted = pattern == nil
+    local before = prompted and opts.capture() or nil
+    if prompted then
+      registers.take_selected()
+      pattern = M.prompt("split")
+    end
+    if not pattern then
+      return
+    end
+
+    if prompted then
+      opts.push_snapshot(before, "split-selection")
+    end
+    local pieces = M.split(state.current_selection(), pattern)
+    if pieces then
+      state.set_preview_selection(pieces)
+    else
+      state.clear_preview()
+    end
+  end
+
+  return commands
 end
 
 return M

@@ -5,22 +5,8 @@ local M = {}
 local Selection = {}
 Selection.__index = Selection
 
-local function sort_ranges(ranges)
-  table.sort(ranges, function(left, right)
-    local start_cmp = position.compare_boundaries(left:from(), right:from())
-    if start_cmp ~= 0 then
-      return start_cmp < 0
-    end
-    return position.compare_boundaries(left:to(), right:to()) < 0
-  end)
-end
-
 function Selection:copy()
-  local ranges = {}
-  for index, range in ipairs(self.ranges) do
-    ranges[index] = range:copy()
-  end
-  return M.new(self.buffer, ranges, self.primary_index)
+  return M.new(self.buffer, self.ranges, self.primary_index)
 end
 
 function Selection:primary()
@@ -31,6 +17,18 @@ function Selection:len()
   return #self.ranges
 end
 
+function Selection:has_same_positions(other)
+  if self.buffer ~= other.buffer or self.primary_index ~= other.primary_index or self:len() ~= other:len() then
+    return false
+  end
+  for index, range in ipairs(self.ranges) do
+    if not range:has_same_positions(other.ranges[index]) then
+      return false
+    end
+  end
+  return true
+end
+
 function Selection:into_single()
   return M.single(self.buffer, self:primary())
 end
@@ -39,6 +37,17 @@ function Selection:select_cursor_cells()
   return self:transform(function(range)
     return range:as_selection()
   end)
+end
+
+function Selection:forward()
+  for _, range in ipairs(self.ranges) do
+    if range:direction() < 0 then
+      return self:transform(function(entry)
+        return entry:direction() < 0 and entry:reversed() or entry
+      end)
+    end
+  end
+  return self
 end
 
 function Selection:transform(transform)
@@ -132,13 +141,94 @@ function Selection:texts()
   return texts
 end
 
+function Selection:trim()
+  local ranges = {}
+  local primary
+  for index, range in ipairs(self.ranges) do
+    local trimmed = range:trim()
+    if trimmed then
+      ranges[#ranges + 1] = trimmed
+      if index == self.primary_index then
+        primary = trimmed
+      end
+    end
+  end
+  if #ranges > 0 then
+    return M.new(self.buffer, ranges, 1, primary or ranges[#ranges])
+  end
+end
+
+local function span_end(buffer, range)
+  if range:is_empty() then
+    -- Merging treats an insertion point as its block cursor cell.
+    return position.boundary_after_cell(buffer, range:start_cell())
+  end
+  return range:to()
+end
+
+local function merged_span(buffer, first, finish, backward)
+  if backward then
+    return range_module.from_boundaries(buffer, finish, first)
+  end
+  return range_module.from_boundaries(buffer, first, finish)
+end
+
+function Selection:merge(consecutive)
+  local buffer = self.buffer
+  local ranges = self.ranges
+  if not consecutive then
+    return M.single(buffer, merged_span(
+      buffer, ranges[1]:from(), span_end(buffer, ranges[#ranges]), self:primary():direction() < 0
+    ))
+  end
+
+  local entries = {}
+  local primary
+  local group = ranges[1]
+  local first, finish = group:from(), span_end(buffer, group)
+  local backward = group:direction() < 0
+  local contains_primary = self.primary_index == 1
+  local combined = false
+
+  local function append_group()
+    local result = combined and merged_span(buffer, first, finish, backward) or group
+    entries[#entries + 1] = result
+    if contains_primary then
+      primary = result
+    end
+  end
+
+  -- The selection already stores its ranges in document order.
+  for index = 2, #ranges do
+    local entry = ranges[index]
+    local start = entry:from()
+    if position.compare_boundaries(start, finish) <= 0 then
+      if not contains_primary then
+        backward = entry:direction() < 0
+      end
+      contains_primary = contains_primary or index == self.primary_index
+      finish = span_end(buffer, entry)
+      combined = true
+    else
+      append_group()
+      group = entry
+      first, finish = start, span_end(buffer, entry)
+      backward = entry:direction() < 0
+      contains_primary = index == self.primary_index
+      combined = false
+    end
+  end
+  append_group()
+  return M.new(buffer, entries, 1, primary)
+end
+
 function Selection:normalize(primary_range)
   if #self.ranges == 0 then
     return self
   end
 
   primary_range = primary_range or self.ranges[self.primary_index]
-  sort_ranges(self.ranges)
+  table.sort(self.ranges, range_module.starts_before)
   local normalized = {}
   local normalized_primary = 1
 
