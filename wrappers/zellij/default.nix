@@ -12,7 +12,7 @@
 let
   shell = lib.getExe selfPkgs.${hostVars.shell};
   editor = lib.getExe selfPkgs.${hostVars.editor};
-  zellij = inputs.nushell-nixpkgs.legacyPackages.${system}.zellij;
+  zellij = import ./package.nix inputs.nushell-nixpkgs.legacyPackages.${system};
   terminalFont = hostVars.fonts.terminal;
   bundleTerminalFont =
     !hostVars.isNixosHost && pkgs.stdenv.hostPlatform.isLinux && terminalFont.packageAttrPath != null;

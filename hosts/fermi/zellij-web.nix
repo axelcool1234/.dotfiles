@@ -1,5 +1,6 @@
 {
   baseVars,
+  config,
   lib,
   pkgs,
   selfPkgs,
@@ -10,7 +11,99 @@ let
   runtime = "/run/${name}";
   policy = "/var/lib/${name}";
   nginx = lib.getExe pkgs.nginx;
+  tailscalePackage = config.services.tailscale.package;
+  tailscale = lib.getExe' tailscalePackage "tailscale";
   zellij = lib.getExe selfPkgs.zellij;
+
+  webAccess = pkgs.writeShellApplication {
+    name = "zellij-web";
+    runtimeInputs = [
+      pkgs.curl
+      pkgs.jq
+      pkgs.systemd
+      tailscalePackage
+    ];
+    text = ''
+      usage() {
+        cat <<'EOF'
+      Usage: zellij-web [start | stop | status]
+             zellij-web token create [LABEL] [--read-only]
+             zellij-web token list
+             zellij-web token revoke LABEL
+             zellij-web token revoke-all
+      EOF
+      }
+
+      case "''${1:-start}" in
+        start)
+          # Fermi leaves the system resolver alone. Read the tailnet name from
+          # Tailscale and use its IP explicitly for the local HTTPS check.
+          if ! host=$(tailscale status --json | jq -er '
+            select(.BackendState == "Running") | .Self.DNSName | rtrimstr(".") | select(length > 0)
+          '); then
+            echo "Connect Fermi to Tailscale before starting Zellij web access." >&2
+            exit 1
+          fi
+          ip=$(tailscale ip -4)
+          systemctl --user start zellij-web.service
+          /run/wrappers/bin/sudo systemctl start zellij-web-serve.service
+
+          url="https://$host"
+          # Wait for Serve to register the endpoint and, on first use, get its
+          # certificate. Check the full path through the allowlist and backend.
+          if ! curl --noproxy '*' --silent --show-error --fail --output /dev/null \
+            --retry 6 --retry-delay 1 --retry-all-errors --retry-max-time 45 \
+            --connect-timeout 8 --max-time 8 --resolve "$host:443:$ip" "$url/info/version"; then
+            echo "The URL is not ready. Check zellij-web status and Fermi's allowlist." >&2
+            exit 1
+          fi
+          printf 'Open %s/ on a device connected to your tailnet.\n' "$url"
+          ;;
+        stop)
+          # Close remote access without terminating browser-created sessions.
+          /run/wrappers/bin/sudo systemctl stop zellij-web-serve.service
+          ;;
+        status)
+          systemctl --user status zellij-web.service --no-pager || true
+          systemctl status zellij-web-serve.service zellij-web-gate.service --no-pager || true
+          ;;
+        token)
+          # Run as the caller so Zellij uses the same database as their sessions.
+          case "''${2:-}:$#" in
+            create:2) exec ${zellij} web --create-token ;;
+            create:3)
+              if [[ "$3" == --read-only ]]; then
+                exec ${zellij} web --create-read-only-token
+              elif [[ -n "$3" && "$3" != -* ]]; then
+                exec ${zellij} web --create-token --token-name "$3"
+              fi
+              ;;
+            create:4)
+              if [[ -n "$3" && "$3" != -* && "$4" == --read-only ]]; then
+                exec ${zellij} web --create-read-only-token --token-name "$3"
+              fi
+              ;;
+            list:2) exec ${zellij} web --list-tokens ;;
+            revoke:3)
+              if [[ -n "$3" ]]; then
+                exec ${zellij} web --revoke-token="$3"
+              fi
+              ;;
+            revoke-all:2) exec ${zellij} web --revoke-all-tokens ;;
+          esac
+          usage >&2
+          exit 2
+          ;;
+        -h|--help|help)
+          usage
+          ;;
+        *)
+          usage >&2
+          exit 2
+          ;;
+      esac
+    '';
+  };
 
   gateConfig = pkgs.writeText "zellij-web-gate.conf" ''
     daemon off;
@@ -66,9 +159,16 @@ in
     disableTaildrop = true;
   };
 
+  environment.systemPackages = [ webAccess ];
+
   preferences.impermanence.persist.systemDirectories = [
     "/var/lib/tailscale"
     policy
+  ];
+  # SQLite stores both login tokens and browser login cookies here. Persist the
+  # directory so SQLite can replace files and write journals alongside the DB.
+  preferences.impermanence.persist.homeDirectories = [
+    { directory = ".local/share/zellij"; mode = "0700"; }
   ];
 
   # Start with an empty allowlist. Only the administrator can edit it.
@@ -93,6 +193,7 @@ in
 
   systemd.services.zellij-web-gate = {
     description = "Tailscale identity check for the Zellij browser server";
+    partOf = [ "zellij-web-serve.service" ];
     serviceConfig = {
       ExecStart = "${nginx} -e stderr -p ${runtime}/ -c ${gateConfig}";
       Type = "exec";
@@ -106,6 +207,19 @@ in
       NoNewPrivileges = true;
       IPAddressDeny = "any";
       IPAddressAllow = "localhost";
+    };
+  };
+
+  # Run foreground Serve under systemd so the terminal used to start it can
+  # close. When this unit stops, Tailscale removes its foreground Serve route.
+  systemd.services.zellij-web-serve = {
+    description = "Private Tailscale HTTPS for Zellij";
+    requires = [ "zellij-web-gate.service" ];
+    bindsTo = [ "tailscaled.service" ];
+    after = [ "tailscaled.service" "zellij-web-gate.service" ];
+    serviceConfig = {
+      ExecStart = "${tailscale} serve --https=443 unix:${runtime}/https.sock";
+      Type = "exec";
     };
   };
 }

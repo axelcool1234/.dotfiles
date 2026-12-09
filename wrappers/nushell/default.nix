@@ -261,7 +261,7 @@ in
           let directory = mktemp --directory --tmpdir nu-zellij-edit.XXXXXX
           let command_file = $directory | path join command.nu
           let history_file = $directory | path join scrollback.dump
-          let zellij = '${lib.getExe inputs.nushell-nixpkgs.legacyPackages.${system}.zellij}'
+          let zellij = '${lib.getExe (import ../zellij/package.nix inputs.nushell-nixpkgs.legacyPackages.${system})}'
           let editor = $env.EDITOR? | default 'nvim'
 
           let edited = try {

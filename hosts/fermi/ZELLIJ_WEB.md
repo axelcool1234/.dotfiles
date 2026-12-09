@@ -29,43 +29,58 @@ entry per person, as shown here.
 The file starts empty. Add your own login first. For collaborators on
 another tailnet, share Fermi with their Tailscale account and restrict
 their access to Fermi on TCP 443 in the tailnet policy. Add their login
-to the file and restart the gate when you want to grant access.
+to the file. If browser access is running, reload the allowlist with
+`sudo systemctl try-restart zellij-web-serve.service`.
 [Tailscale device sharing](https://tailscale.com/docs/features/sharing)
 
 ## Start browser access
 
-Run these commands from your normal account on Fermi.
+From your normal account on Fermi, run `zellij-web start`. It starts the
+services and prints the HTTPS URL once it can reach the login page. You can
+close the terminal that started it. If you previously ran `tailscale serve`
+in a terminal, stop that command with Ctrl+C before switching to this one.
+
+Create a login token once and keep it somewhere private.
 
 ```sh
-systemctl --user start zellij-web.service
-zellij web --create-token
-sudo systemctl start zellij-web-gate.service
-sudo tailscale serve --https=443 unix:/run/zellij-web/https.sock
+zellij-web token create
 ```
 
-Keep Serve running in the foreground while using the browser. Open its
-HTTPS URL on your phone or computer, then enter your token. Use the
-Zellij Share menu to enable sharing on a session you already have open.
+Open the printed URL on your phone or computer and enter the token. Zellij's
+login token lasts until you revoke it. The browser login lasts up to four
+weeks with **Remember me**. Without it, Zellij expires the browser credential
+after five minutes. You can enter the same login token again.
+
+After a reboot, Tailscale reconnects and the allowlist and tokens are still
+available. Log into Fermi and run `zellij-web start` again. Running shell
+processes end when Fermi reboots. Tailscale device enrollment has its own
+key expiry, which you can check in the Tailscale Machines page.
+
+Use the Zellij Share menu to enable sharing on a session you already have open.
 To join the same session, open the same URL with its name appended,
-such as `/pairing`. Create a separate token for each collaborator and
-use `zellij web --create-read-only-token` when they only need to watch.
-Keep track of the token name Zellij prints so you can revoke it later.
+such as `/pairing`. Create a separate token for each collaborator. For
+example, `zellij-web token create pairing-guest` labels a write token
+`pairing-guest`. Add `--read-only` after the label when they only need to
+watch. Give them the generated secret after the colon. Keep the label so
+you can revoke the token later.
+Run `zellij-web token list` to see the labels, creation dates, and read-only
+status. Token secrets are only shown when created.
 
 ## Revoke access or stop the browser server
 
 Remove the person's entry from the allowlist, revoke their token, and
-restart the gate to disconnect existing browser connections.
+restart the service to disconnect existing browser connections.
 
 ```sh
-zellij web --revoke-token TOKEN_NAME
-sudo systemctl restart zellij-web-gate.service
+zellij-web token revoke pairing-guest
+sudo systemctl try-restart zellij-web-serve.service
 ```
 
-To end remote access, stop Serve with Ctrl+C and stop the gate.
+Run `zellij-web token revoke-all` to revoke every token and clear its saved
+browser logins. Existing browser connections can stay open until they disconnect.
 
-```sh
-sudo systemctl stop zellij-web-gate.service
-```
+Run `zellij-web status` to see the services. Run `zellij-web stop` to end
+remote access while keeping your Zellij sessions running.
 
 You can also run `systemctl --user stop zellij-web.service` to stop the
 loopback server. This also ends Zellij sessions started by that service.

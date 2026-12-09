@@ -1,0 +1,28 @@
+--- a/zellij-utils/src/cli.rs
++++ b/zellij-utils/src/cli.rs
+@@ -786,3 +786,11 @@
+     /// retrieved. Returns the token name and the token.
+-    #[clap(long, value_parser, exclusive(true), display_order = 7)]
++    #[clap(
++        long,
++        value_parser,
++        conflicts_with_all(&[
++            "start", "status", "timeout", "daemonize", "server_startup_timeout",
++            "create_read_only_token", "ip", "port", "cert", "key"
++        ]),
++        display_order = 7
++    )]
+     pub create_token: bool,
+@@ -792,3 +800,11 @@
+     /// Create a read-only login token (can only attach to existing sessions as watcher)
+-    #[clap(long, value_parser, exclusive(true), display_order = 9)]
++    #[clap(
++        long,
++        value_parser,
++        conflicts_with_all(&[
++            "start", "status", "timeout", "daemonize", "server_startup_timeout",
++            "create_token", "ip", "port", "cert", "key"
++        ]),
++        display_order = 9
++    )]
+     pub create_read_only_token: bool,
