@@ -13,6 +13,7 @@
     ./firewall.nix
     ./impermanence.nix
     ./redprint.nix
+    ./zellij-web.nix
   ];
 
   # Work around a VT regression in newer kernels that can panic in csi_J while
