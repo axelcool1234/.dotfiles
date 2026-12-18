@@ -125,27 +125,30 @@ function M.new(opts)
             end
             local col = scan and scan(hit.byteidx) or position.grapheme_col_from_byte_col0(line, hit.byteidx)
             local target = { row, col }
-            if rank ~= 0 or not same_pos(target, origin) then
-              local end_byte = hit.byteidx + #hit.text
-              local last_byte = end_byte - 1
-              local end_col = scan and scan(last_byte) or position.grapheme_col_from_byte_col0(line, last_byte)
-              local next_char
-              if scan then
-                local _, grapheme = scan(end_byte)
-                next_char = grapheme
-              else
-                next_char = position.grapheme_at(line, position.grapheme_col_from_byte_col0(line, end_byte))
-              end
-              matches[#matches + 1] = {
-                win = win,
-                buffer = buffer,
-                pos = target,
-                end_pos = { row, end_col },
-                next_char = next_char,
-                distance = math.abs(row - origin[1]) * width + math.abs(col - origin[2]),
-                win_rank = rank,
-              }
+            local start_byte = hit.byteidx
+            local end_byte = start_byte + #hit.text
+            local next_char
+            if scan then
+              local _, grapheme = scan(end_byte)
+              next_char = grapheme
+            else
+              next_char = position.grapheme_at(line, position.grapheme_col_from_byte_col0(line, end_byte))
+              -- Highlight complete graphemes when the match ends inside one.
+              local last_col = position.grapheme_col_from_byte_col0(line, end_byte - 1)
+              start_byte = position.byte_col0_from_grapheme_col(line, col)
+              end_byte = position.byte_col0_from_grapheme_col(line, last_col + 1)
             end
+            matches[#matches + 1] = {
+              win = win,
+              buffer = buffer,
+              pos = target,
+              start_byte = start_byte,
+              end_byte = end_byte,
+              next_char = next_char,
+              jumpable = rank ~= 0 or not same_pos(target, origin),
+              distance = math.abs(row - origin[1]) * width + math.abs(col - origin[2]),
+              win_rank = rank,
+            }
           end
         end
       end
@@ -171,7 +174,7 @@ function M.new(opts)
     local next_chars = {}
     for _, match in ipairs(matches) do
       local next_char = match.next_char
-      if next_char then
+      if match.jumpable and next_char then
         next_chars[smart_case_fold(next_char, pattern)] = true
       end
     end
@@ -196,7 +199,7 @@ function M.new(opts)
     local labeled = {}
     for _, match in ipairs(matches) do
       local preserved = used_labels[pos_id(match.pos, match.win)]
-      if preserved and available_lookup[preserved] then
+      if match.jumpable and preserved and available_lookup[preserved] then
         match.label = preserved
         labeled[#labeled + 1] = match
         available_lookup[preserved] = nil
@@ -217,7 +220,7 @@ function M.new(opts)
       end
 
       local id = pos_id(match.pos, match.win)
-      if not assigned[id] then
+      if match.jumpable and not assigned[id] then
         match.label = available[1]
         labeled[#labeled + 1] = match
         table.remove(available, 1)
@@ -254,9 +257,10 @@ function M.new(opts)
     end
   end
 
-  local function render_matches(matches, word_jump)
+  local function render_matches(matches, opts)
     local queued_label_extmarks = {}
     local queued_label_order = {}
+    local word_jump = opts.word_jump
     local label_hl = word_jump and { "ErrorMsg", "HelixFlashJumpLabel" } or "HelixFlashLabel"
     local current_hl = word_jump and "HelixFlashJumpCurrent" or "HelixFlashCurrent"
 
@@ -328,12 +332,19 @@ function M.new(opts)
       })
     end
 
-    for index, match in ipairs(matches) do
+    for _, match in ipairs(matches) do
       local buffer = match.buffer
       local end_pos = match.end_pos or match.pos
-      local start_row0, start_col = position.byte_before_cell(buffer, match.pos)
-      local end_row0, end_col = position.byte_after_cell(buffer, end_pos)
-      local hl_group = (match.current or index == 1) and current_hl or "HelixFlashTarget"
+      local start_row0, start_col, end_row0, end_col
+      if word_jump then
+        start_row0, start_col = match.pos[1] - 1, match.start_byte
+        end_row0, end_col = start_row0, match.end_byte
+      else
+        start_row0, start_col = position.byte_before_cell(buffer, match.pos)
+        end_row0, end_col = position.byte_after_cell(buffer, end_pos)
+      end
+      local enter_target = match == opts.enter_target
+      local hl_group = (match.current or enter_target) and current_hl or "HelixFlashTarget"
       local should_highlight = match.highlight
       if should_highlight == nil then
         should_highlight = true
@@ -345,7 +356,7 @@ function M.new(opts)
           end_col = end_col,
           hl_group = hl_group,
           strict = false,
-          priority = 6100,
+          priority = enter_target and 6101 or 6100,
         })
       end
 
@@ -424,7 +435,7 @@ function M.new(opts)
         render_backdrop(vim.api.nvim_win_get_buf(win), win)
       end
     end
-    render_matches(matches, opts.word_jump)
+    render_matches(matches, opts)
     vim.api.nvim_echo({ { "flash: " .. pattern, "ModeMsg" } }, false, {})
     vim.cmd.redraw()
   end
@@ -540,6 +551,7 @@ function M.new(opts)
     local wins = target_windows(multi_window)
     local pattern = ""
     local matches = {}
+    local labeled = {}
     local used_labels = {}
     local render_opts = { word_jump = true }
 
@@ -563,19 +575,27 @@ function M.new(opts)
             pattern = vim.fn.strcharpart(pattern, 0, vim.fn.strchars(pattern) - 1)
           end
         elseif key == "<CR>" or key == "<Enter>" then
-          if #matches > 0 then
-            return { win = matches[1].win, buffer = matches[1].buffer, pos = matches[1].pos }
+          if render_opts.enter_target then
+            return render_opts.enter_target
           end
         elseif is_printable_char(char) then
-          for _, match in ipairs(matches) do
+          for _, match in ipairs(labeled) do
             if match.label == char then
-              return { win = match.win, buffer = match.buffer, pos = match.pos }
+              return match
             end
           end
           pattern = pattern .. char
         end
 
-        matches, used_labels = assign_labels(collect_visible_matches(wins, win, origin, pattern), pattern, used_labels)
+        matches = collect_visible_matches(wins, win, origin, pattern)
+        render_opts.enter_target = matches[1]
+        for _, match in ipairs(matches) do
+          if match.jumpable then
+            render_opts.enter_target = match
+            break
+          end
+        end
+        labeled, used_labels = assign_labels(matches, pattern, used_labels)
         render(wins, pattern, matches, render_opts)
       end
     end)
@@ -680,7 +700,7 @@ function M.new(opts)
     local snapshot = prepare_selection()
     local primary = snapshot.selection:primary()
     local target = pick_visible_word_target(primary:cursor(), not snapshot.extend_mode)
-    if not target then
+    if not target or not target.jumpable then
       state.restore_snapshot(snapshot)
       return
     end

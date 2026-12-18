@@ -91,35 +91,90 @@ local ok, err = xpcall(function()
         :format(trial, needle, vim.inspect(origin), vim.inspect(actual), vim.inspect(expected)))
   end
 
-  vim.api.nvim_buf_set_lines(buffer, 0, -1, false, { "@ é界 tail", "é界" })
-  vim.api.nvim_win_set_cursor(0, { 1, 0 })
   local namespace = vim.api.nvim_get_namespaces()["axelcool1234-helix-flash"]
-  local keys = { "é", "界" }
-  vim.fn.getcharstr = function()
-    if #keys > 0 then
-      return table.remove(keys, 1)
-    end
-    local highlights, labels = {}, {}
-    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buffer, namespace, 0, -1, { details = true })) do
-      local row, col, details = mark[2], mark[3], mark[4]
-      if details.virt_text then
-        assert(vim.deep_equal(details.virt_text[1][2], { "ErrorMsg", "HelixFlashJumpLabel" })
-            and details.hl_mode == "replace",
-          "z labels should use the theme's error colors independently of the underlying highlight")
-        labels[row + 1] = col
-      elseif details.hl_group == "HelixFlashJumpCurrent" or details.hl_group == "HelixFlashTarget" then
-        highlights[row + 1] = { col, details.end_col }
+  local function prompt_marks(lines, keys, opts)
+    opts = opts or {}
+    vim.api.nvim_buf_set_lines(buffer, 0, -1, false, lines)
+    vim.api.nvim_win_set_cursor(0, opts.cursor or { 1, 0 })
+    vim.cmd.redraw()
+    local marks
+    local read_after_enter = false
+    vim.fn.getcharstr = function()
+      if #keys > 0 then
+        return table.remove(keys, 1)
       end
+      if not marks then
+        marks = vim.api.nvim_buf_get_extmarks(buffer, namespace, 0, -1, { details = true })
+        return opts.confirm and "\r" or nil
+      end
+      read_after_enter = true
+      return nil
     end
-    assert(vim.deep_equal(highlights, { { 2, #"@ é界" }, { 0, #"é界" } }),
-      "z should highlight the entire multibyte substring in each match")
-    assert(vim.deep_equal(labels, { #"@ é界", #"é界" }),
-      "z should place both labels after their matches, including at the end of the line")
-    return nil
+    helix.flash_jump()
+    assert(not read_after_enter, "Enter should close the prompt when there is a match")
+    assert(#vim.api.nvim_buf_get_extmarks(buffer, namespace, 0, -1, {}) == 0,
+      "z should remove its highlights and labels when the prompt closes")
+    return assert(marks, "z should render the search before the prompt closes")
   end
-  helix.flash_jump()
-  assert(#vim.api.nvim_buf_get_extmarks(buffer, namespace, 0, -1, {}) == 0,
-    "z should remove its highlights and labels after cancellation")
+
+  local highlights, labels = {}, {}
+  for _, mark in ipairs(prompt_marks({ "@ é界 tail", "é界" }, { "é", "界" })) do
+    local row, col, details = mark[2], mark[3], mark[4]
+    if details.virt_text then
+      assert(vim.deep_equal(details.virt_text[1][2], { "ErrorMsg", "HelixFlashJumpLabel" })
+          and details.hl_mode == "replace",
+        "z labels should use the theme's error colors independently of the underlying highlight")
+      labels[row + 1] = col
+    elseif details.hl_group == "HelixFlashJumpCurrent" or details.hl_group == "HelixFlashTarget" then
+      highlights[row + 1] = { col, details.end_col }
+    end
+  end
+  assert(vim.deep_equal(highlights, { { 2, #"@ é界" }, { 0, #"é界" } }),
+    "z should highlight the entire multibyte substring in each match")
+  assert(vim.deep_equal(labels, { #"@ é界", #"é界" }),
+    "z should place both labels after their matches, including at the end of the line")
+
+  local repeated = ("xx "):rep(20)
+  local match_count, label_count, current_count = 0, 0, 0
+  for _, mark in ipairs(prompt_marks({ repeated, repeated, repeated }, { "x", "x" })) do
+    local col, details = mark[3], mark[4]
+    if details.virt_text then
+      label_count = label_count + 1
+    elseif details.hl_group == "HelixFlashJumpCurrent" or details.hl_group == "HelixFlashTarget" then
+      match_count = match_count + 1
+      current_count = current_count + (details.hl_group == "HelixFlashJumpCurrent" and 1 or 0)
+      assert(details.end_col == col + 2, "each available or unlabeled match should highlight both characters")
+    end
+  end
+  assert(match_count == 60 and label_count == 52 and current_count == 1,
+    "z should highlight all matches, including the origin and those beyond the label budget")
+
+  local continuations = {}
+  for byte = string.byte("a"), string.byte("z") do
+    continuations[#continuations + 1] = "1" .. string.char(byte)
+  end
+  local unlabeled_marks = prompt_marks({ "1a @          1b", table.concat(continuations, " ") }, { "1" }, {
+    cursor = { 1, 3 },
+    confirm = true,
+  })
+  match_count, current_count = 0, 0
+  for _, mark in ipairs(unlabeled_marks) do
+    local details = mark[4]
+    assert(not details.virt_text, "z should display no labels when all label keys are reserved")
+    if details.hl_group == "HelixFlashJumpCurrent" then
+      current_count = current_count + 1
+      assert(mark[2] == 0 and mark[3] == 0, "the Enter highlight should mark the nearest match behind the cursor")
+    elseif details.hl_group == "HelixFlashTarget" then
+      match_count = match_count + 1
+    end
+  end
+  assert(match_count == 27 and current_count == 1, "z should highlight all matches with every label key reserved")
+  assert(vim.deep_equal(vim.api.nvim_win_get_cursor(0), { 1, 0 }),
+    "Enter should jump to the nearest match even when it has no label")
+
+  prompt_marks({ "1a" }, { "1" }, { confirm = true })
+  assert(vim.deep_equal(vim.api.nvim_win_get_cursor(0), { 1, 0 }),
+    "Enter should close the prompt when the cursor is already on the only match")
 end, debug.traceback)
 
 vim.fn.getcharstr = original_getcharstr
