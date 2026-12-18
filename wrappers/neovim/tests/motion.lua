@@ -1837,6 +1837,7 @@ local cases = {
       vim.cmd("only")
       reset_case({ "alpha" }, 1, 0)
       local left_win = vim.api.nvim_get_current_win()
+      local left_buffer = vim.api.nvim_get_current_buf()
       vim.cmd("vnew")
       local right_win = vim.api.nvim_get_current_win()
       vim.bo.filetype = "text"
@@ -1862,7 +1863,27 @@ local cases = {
 
       assert_equal(vim.api.nvim_get_current_win(), right_win, "z should switch to the target window when the chosen match is visible there")
       assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 0 }, "z should place the cursor on the chosen match in the other window")
+      helix.jump_backward()
+      assert_equal(vim.api.nvim_get_current_buf(), left_buffer, "Ctrl-o should reach the origin from the destination window")
+      helix.jump_forward()
+      assert_equal(current_lines(), { "beta" }, "Ctrl-i should return to the other buffer")
       vim.cmd("only")
+    end,
+  },
+  {
+    name = "flash jump can choose another split displaying the same match",
+    run = function()
+      with_fresh_jumplist_tab(function()
+        reset_case({ "alpha beta" }, 1, 0)
+        local origin_win = vim.api.nvim_get_current_win()
+        vim.cmd.vsplit()
+        local target_win = vim.api.nvim_get_current_win()
+        vim.api.nvim_set_current_win(origin_win)
+
+        with_stubbed_getcharstr({ "b", "s" }, helix.flash_jump)
+        assert_equal(vim.api.nvim_get_current_win(), target_win, "the second label should choose the other split")
+        assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 6 }, "the other split should land on the shared occurrence")
+      end)
     end,
   },
   {
@@ -1892,6 +1913,9 @@ local cases = {
       assert_equal(selection_texts(), { "alpha b" }, "z in select mode should collapse to primary and extend it to the chosen target")
       assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 6 }, "z in select mode should leave the primary cursor on the chosen target")
       assert_equal(vim.g.helix_mode_label, "SELECT", "z in select mode should stay in select mode")
+      helix.jump_backward()
+      assert_equal(selection_texts(), { "alpha", "gamma" }, "Ctrl-o should restore both original selections")
+      assert_equal(vim.g.helix_mode_label, "SELECT", "Ctrl-o should stay in select mode")
     end,
   },
   {
@@ -1930,7 +1954,7 @@ local cases = {
       end
 
       local ok, err = pcall(function()
-        helix.flash_jump()
+        assert_no_jumplist_push("cancelled flash jump", helix.flash_jump)
       end)
       vim.fn.getcharstr = original_getcharstr
       if not ok then
@@ -4148,15 +4172,18 @@ local jumplist_cases = {
     end,
   },
   {
-    name = "flash jump does not record a jumplist entry",
+    name = "flash jump records a jumplist entry and can be traversed in both directions",
     run = function()
       with_fresh_jumplist_tab(function()
         reset_case({ "alpha beta gamma" }, 1, 0)
         with_stubbed_getcharstr({ "b", "a" }, function()
-          assert_no_jumplist_push("flash_jump", function()
-            helix.flash_jump()
-          end)
+          assert_jumplist_push("flash-jump", "flash_jump", helix.flash_jump)
         end)
+        assert_equal(jumplist_items()[1].cursor_pos, { 1, 1 }, "the jump should save the original cursor")
+        helix.jump_backward()
+        assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 0 }, "Ctrl-o should restore the origin")
+        helix.jump_forward()
+        assert_equal(vim.api.nvim_win_get_cursor(0), { 1, 6 }, "Ctrl-i should restore the destination")
       end)
     end,
   },

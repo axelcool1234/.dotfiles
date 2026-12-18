@@ -101,11 +101,6 @@ local registers = registers_module.new({
 
 local macro = macro_module.new(registers, refresh_lualine)
 
-local flash = flash_module.new({
-  state = state,
-  getcharstr = getcharstr,
-})
-
 local layout = layout_module.new(state, history)
 local put = paste_module.new(state, registers, history)
 local editing = selection_edit.new(state, history, registers, insert)
@@ -136,6 +131,12 @@ M.jump_backward = jumps.backward
 M.jump_forward = jumps.forward
 M.jump_to_jumplist = jumps.jump_to
 M.jumplist_items = jumplist.items
+
+local flash = flash_module.new({
+  state = state,
+  getcharstr = getcharstr,
+  push_snapshot = jumplist.push_snapshot,
+})
 
 local search = search_module.new({
   state = state,

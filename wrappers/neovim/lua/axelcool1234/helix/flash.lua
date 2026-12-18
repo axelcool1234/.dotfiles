@@ -11,6 +11,7 @@ local treesitter_label_alphabet = label_alphabet:gsub("n", ""):gsub("p", "")
 local function setup_highlights()
   vim.api.nvim_set_hl(0, "HelixFlashLabel", { link = "Substitute", default = true })
   vim.api.nvim_set_hl(0, "HelixFlashTarget", { link = "Search", default = true })
+  vim.api.nvim_set_hl(0, "HelixFlashJumpCurrent", { link = "IncSearch", default = true })
   vim.api.nvim_set_hl(0, "HelixFlashCurrent", { link = "Visual", default = true })
   vim.api.nvim_set_hl(0, "HelixFlashCursor", { link = "Cursor", default = true })
   vim.api.nvim_set_hl(0, "HelixFlashBackdrop", { link = "Comment", default = true })
@@ -58,6 +59,7 @@ function M.new(opts)
   local flash = {}
   local state = opts.state
   local getcharstr = assert(opts.getcharstr, "getcharstr helper is required")
+  local push_snapshot = assert(opts.push_snapshot, "jumplist push callback is required")
   local namespace = vim.api.nvim_create_namespace("axelcool1234-helix-flash")
 
   setup_highlights()
@@ -125,6 +127,8 @@ function M.new(opts)
             local target = { row, col }
             if rank ~= 0 or not same_pos(target, origin) then
               local end_byte = hit.byteidx + #hit.text
+              local last_byte = end_byte - 1
+              local end_col = scan and scan(last_byte) or position.grapheme_col_from_byte_col0(line, last_byte)
               local next_char
               if scan then
                 local _, grapheme = scan(end_byte)
@@ -136,6 +140,7 @@ function M.new(opts)
                 win = win,
                 buffer = buffer,
                 pos = target,
+                end_pos = { row, end_col },
                 next_char = next_char,
                 distance = math.abs(row - origin[1]) * width + math.abs(col - origin[2]),
                 win_rank = rank,
@@ -249,9 +254,11 @@ function M.new(opts)
     end
   end
 
-  local function render_matches(matches)
+  local function render_matches(matches, word_jump)
     local queued_label_extmarks = {}
     local queued_label_order = {}
+    local label_hl = word_jump and { "ErrorMsg", "HelixFlashJumpLabel" } or "HelixFlashLabel"
+    local current_hl = word_jump and "HelixFlashJumpCurrent" or "HelixFlashCurrent"
 
     local function queue_label(buffer, row0, col0, label, style)
       style = style or "overlay"
@@ -268,7 +275,7 @@ function M.new(opts)
         queued_label_extmarks[id] = queued
         queued_label_order[#queued_label_order + 1] = queued
       end
-      queued.virt_text[#queued.virt_text + 1] = { label, "HelixFlashLabel" }
+      queued.virt_text[#queued.virt_text + 1] = { label, label_hl }
     end
 
     local function flush_labels()
@@ -276,7 +283,7 @@ function M.new(opts)
         vim.api.nvim_buf_set_extmark(queued.buffer, namespace, queued.row0, queued.col0, {
           virt_text = queued.virt_text,
           virt_text_pos = queued.style,
-          hl_mode = "combine",
+          hl_mode = word_jump and "replace" or "combine",
           strict = false,
           priority = 6200,
         })
@@ -326,7 +333,7 @@ function M.new(opts)
       local end_pos = match.end_pos or match.pos
       local start_row0, start_col = position.byte_before_cell(buffer, match.pos)
       local end_row0, end_col = position.byte_after_cell(buffer, end_pos)
-      local hl_group = match.current and "HelixFlashCurrent" or (index == 1 and "HelixFlashCurrent" or "HelixFlashTarget")
+      local hl_group = (match.current or index == 1) and current_hl or "HelixFlashTarget"
       local should_highlight = match.highlight
       if should_highlight == nil then
         should_highlight = true
@@ -360,7 +367,9 @@ function M.new(opts)
           queue_label_once(before_row0, before_col)
         end
 
-        if not next(rendered_label_points) then
+        if word_jump then
+          queue_label_once(end_row0, end_col)
+        elseif not next(rendered_label_points) then
           queue_label_once(start_row0, start_col)
         end
 
@@ -415,7 +424,7 @@ function M.new(opts)
         render_backdrop(vim.api.nvim_win_get_buf(win), win)
       end
     end
-    render_matches(matches)
+    render_matches(matches, opts.word_jump)
     vim.api.nvim_echo({ { "flash: " .. pattern, "ModeMsg" } }, false, {})
     vim.cmd.redraw()
   end
@@ -532,8 +541,14 @@ function M.new(opts)
     local pattern = ""
     local matches = {}
     local used_labels = {}
+    local render_opts = { word_jump = true }
 
-    render(wins, pattern, matches)
+    vim.api.nvim_set_hl(0, "HelixFlashJumpLabel", {
+      bold = true,
+      reverse = true,
+      default = true,
+    })
+    render(wins, pattern, matches, render_opts)
 
     local ok, result = pcall(function()
       while true do
@@ -561,7 +576,7 @@ function M.new(opts)
         end
 
         matches, used_labels = assign_labels(collect_visible_matches(wins, win, origin, pattern), pattern, used_labels)
-        render(wins, pattern, matches)
+        render(wins, pattern, matches, render_opts)
       end
     end)
 
@@ -670,21 +685,21 @@ function M.new(opts)
       return
     end
 
-    if snapshot.extend_mode then
-      if target.buffer ~= snapshot.buffer then
-        vim.notify("flash jump across buffers is not supported in select mode", vim.log.levels.WARN)
-        state.restore_snapshot(snapshot)
-        return
-      end
-      switch_window(target.win)
-      state.enter_extend_mode()
-      select_span(target.buffer, primary:anchor_cell(), target.pos)
+    if snapshot.extend_mode and target.buffer ~= snapshot.buffer then
+      vim.notify("flash jump across buffers is not supported in select mode", vim.log.levels.WARN)
+      state.restore_snapshot(snapshot)
       return
     end
 
     switch_window(target.win)
-    state.clear_preview({ keep_insert_mode = true })
-    state_module.move_cursor_to_pos(target.pos)
+    if snapshot.extend_mode then
+      state.enter_extend_mode()
+      select_span(target.buffer, primary:anchor_cell(), target.pos)
+    else
+      state.clear_preview({ keep_insert_mode = true })
+      state_module.move_cursor_to_pos(target.pos)
+    end
+    push_snapshot(snapshot, "flash-jump", target.win)
   end
 
   function flash.select_syntax()

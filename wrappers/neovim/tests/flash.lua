@@ -90,6 +90,36 @@ local ok, err = xpcall(function()
       ("Flash target mismatch in trial %d for %q from %s: got %s, expected %s")
         :format(trial, needle, vim.inspect(origin), vim.inspect(actual), vim.inspect(expected)))
   end
+
+  vim.api.nvim_buf_set_lines(buffer, 0, -1, false, { "@ é界 tail", "é界" })
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  local namespace = vim.api.nvim_get_namespaces()["axelcool1234-helix-flash"]
+  local keys = { "é", "界" }
+  vim.fn.getcharstr = function()
+    if #keys > 0 then
+      return table.remove(keys, 1)
+    end
+    local highlights, labels = {}, {}
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buffer, namespace, 0, -1, { details = true })) do
+      local row, col, details = mark[2], mark[3], mark[4]
+      if details.virt_text then
+        assert(vim.deep_equal(details.virt_text[1][2], { "ErrorMsg", "HelixFlashJumpLabel" })
+            and details.hl_mode == "replace",
+          "z labels should use the theme's error colors independently of the underlying highlight")
+        labels[row + 1] = col
+      elseif details.hl_group == "HelixFlashJumpCurrent" or details.hl_group == "HelixFlashTarget" then
+        highlights[row + 1] = { col, details.end_col }
+      end
+    end
+    assert(vim.deep_equal(highlights, { { 2, #"@ é界" }, { 0, #"é界" } }),
+      "z should highlight the entire multibyte substring in each match")
+    assert(vim.deep_equal(labels, { #"@ é界", #"é界" }),
+      "z should place both labels after their matches, including at the end of the line")
+    return nil
+  end
+  helix.flash_jump()
+  assert(#vim.api.nvim_buf_get_extmarks(buffer, namespace, 0, -1, {}) == 0,
+    "z should remove its highlights and labels after cancellation")
 end, debug.traceback)
 
 vim.fn.getcharstr = original_getcharstr
