@@ -24,6 +24,25 @@ in
   ];
 
   config = {
+    # Append fallback tools so project environments keep precedence.
+    runtimePkgs = with pkgs; [
+      bfs
+      coreutils
+      diffutils
+      file
+      findutils
+      gawk
+      gnused
+      gnutar
+      gzip
+      jq
+      python3
+      ripgrep
+      ugrep
+      unzip
+      which
+    ];
+
     settings = lib.mkDefault {
       approval_policy = "never";
       model = "gpt-6.2-sol";
