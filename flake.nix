@@ -7,13 +7,11 @@
     # Main nixpkgs source used for packages and NixOS systems.
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
-    # Nushell 0.117 adds generate completions. This input upgrades just Nushell
-    # while the main nixpkgs pin continues to supply the rest of the system.
-    # Once this version is available on nixpkgs we can remove it.
-    nushell-nixpkgs.url = "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c";
-
     # Hardware-specific NixOS modules from the NixOS hardware project.
-    nixos-hardware.url = "github:NixOS/nixos-hardware/master";
+    nixos-hardware = {
+      url = "github:NixOS/nixos-hardware/master";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
 
     # Declarative disk partitioning and formatting.
     disko = {
@@ -34,7 +32,10 @@
     };
 
     # Package wrapping library.
-    wrapper-modules.url = "github:BirdeeHub/nix-wrapper-modules";
+    wrapper-modules = {
+      url = "github:BirdeeHub/nix-wrapper-modules";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
 
     # Browser input for the configured default browser implementation.
     glide = {
@@ -75,12 +76,6 @@
     # Noctalia v5 shell.
     noctalia = {
       url = "github:noctalia-dev/noctalia";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-
-    # Native Wayland file manager.
-    luciole = {
-      url = "github:noctalia-dev/luciole";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 

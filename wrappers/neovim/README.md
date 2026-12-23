@@ -1,14 +1,14 @@
 # Neovim wrapper maintenance
 
-[default.nix](default.nix) pins Neovim, supplies its runtime parsers and plugins,
+[default.nix](default.nix) wraps Neovim from nixpkgs, supplies its plugins,
 and applies the local patches. [init.lua](init.lua) starts the user
 configuration. Build and test the wrapper through the flake so the runtime,
 Tree-sitter queries, plugins, and Neovim binary come from the same build.
 
-When advancing the Neovim pin, compare its shipped runtime queries against
-the parser revisions in the wrapper. The 0.13 update aligns the C, diff,
-Markdown, Markdown inline, and Vimdoc parsers with the release. Include
-Tree-sitter-driven motion and match tests alongside the normal startup check.
+When nixpkgs updates Neovim, compare its shipped runtime queries against the
+parser revisions in nixpkgs. For 0.13, verify the C, diff, Markdown,
+Markdown inline, and Vimdoc parsers. Include Tree-sitter-driven motion and
+match tests alongside the normal startup check.
 
 ## Helix behavior on Neovim 0.13
 
@@ -160,7 +160,7 @@ extmarks. The renderer scopes both namespaces to the focused window with
 window-local highlights. This keeps both kinds of decoration out of the
 other pane when two splits display the same buffer. The saved selection
 and its tracking extmarks remain in the selection state. When advancing the
-Neovim pin, recheck the scope API and run the same-buffer screen test.
+Neovim version, recheck the scope API and run the same-buffer screen test.
 [Preview renderer](lua/axelcool1234/helix/selection_preview.lua) ·
 [Neovim namespace scoping](https://neovim.io/doc/user/api/#nvim__ns_set()) ·
 [Screen regression](tests/selection_preview.lua)

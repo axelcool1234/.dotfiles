@@ -10,7 +10,8 @@ local pickers = require("axelcool1234.pickers")
 local position = require("axelcool1234.helix.position")
 local range_module = require("axelcool1234.helix.range")
 local state_module = require("axelcool1234.helix.state")
-local headless_insert = require("wrappers.neovim.tests.support.headless_insert")
+local test_dir = vim.fs.dirname(debug.getinfo(1, "S").source:sub(2))
+local headless_insert = dofile(vim.fs.joinpath(test_dir, "support", "headless_insert.lua"))
 
 local function assert_equal(actual, expected, label)
   if not vim.deep_equal(actual, expected) then

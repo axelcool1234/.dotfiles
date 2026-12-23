@@ -1,18 +1,16 @@
 {
   config,
   hostVars,
-  inputs,
   lib,
   myLib,
   pkgs,
   selfPkgs,
-  system,
   ...
 }:
 let
   shell = lib.getExe selfPkgs.${hostVars.shell};
   editor = lib.getExe selfPkgs.${hostVars.editor};
-  zellij = import ./package.nix inputs.nushell-nixpkgs.legacyPackages.${system};
+  zellij = import ./package.nix pkgs;
   terminalFont = hostVars.fonts.terminal;
   bundleTerminalFont =
     !hostVars.isNixosHost && pkgs.stdenv.hostPlatform.isLinux && terminalFont.packageAttrPath != null;
@@ -42,8 +40,6 @@ in
   imports = [ ./module.nix ];
 
   config = {
-    # The main nixpkgs pin predates the native terminal. Reuse the newer pin
-    # already supplying Nushell so this trial doesn't need another input.
     package = zellij;
 
     # NixOS syncs these settings during user activation. A standalone launch

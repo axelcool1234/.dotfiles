@@ -10,52 +10,6 @@
 let
   useNoctaliaTheme = hostVars.desktopShell == "noctalia";
   helixQueries = "${inputs.modded-helix}/runtime/queries";
-  neovim = pkgs.neovim-unwrapped.overrideAttrs (
-    final: previous: {
-      version = "0.13.0";
-      src = pkgs.fetchFromGitHub {
-        owner = "neovim";
-        repo = "neovim";
-        tag = "v${final.version}";
-        hash = "sha256-eV7Ur/mQdD7X5rk3MNDKn+If/b/e72tuX1P+AM25z6I=";
-      };
-      # Match the parsers used by the release's runtime queries.
-      treesitter-parsers =
-        let
-          grammar =
-            language: repository: rev: hash: location:
-            pkgs.tree-sitter.buildGrammar {
-              inherit language location;
-              version = "neovim-${final.version}";
-              src = pkgs.fetchurl {
-                url = "https://github.com/${repository}/archive/${rev}.tar.gz";
-                inherit hash;
-              };
-            };
-          markdown = "tree-sitter-grammars/tree-sitter-markdown";
-          markdownHash = "sha256:481ce2c1cce7b1130bc8455c186052bd0fa461f1ff488666994c6a3da7fca2ac";
-        in
-        previous.treesitter-parsers
-        // {
-          c =
-            grammar "c" "tree-sitter-grammars/tree-sitter-c" "v0.24.3"
-              "sha256:5dfc26299754bfec28fc91db880a16b32c67be28eef728222978b5ae923a00f7"
-              null;
-          diff =
-            grammar "diff" "tree-sitter-grammars/tree-sitter-diff" "v0.2.0"
-              "sha256:6092f7fd11e186d96d3c130fdbe8d03cfc426ee9cc62cf4a2112571b1b0372e6"
-              null;
-          vimdoc =
-            grammar "vimdoc" "neovim/tree-sitter-vimdoc" "v4.3.0"
-              "sha256:4c46119abf86fcb29bc66878eb9a37666a936589769bea2b76308cd2119dfaf5"
-              null;
-          markdown = grammar "markdown" markdown "v0.5.4" markdownHash "tree-sitter-markdown";
-          markdown_inline =
-            grammar "markdown_inline" markdown "v0.5.4" markdownHash
-              "tree-sitter-markdown-inline";
-        };
-    }
-  );
   # README.md documents the replay costs, upstream assumptions, and removal
   # checks for the patches applied here.
   cmpBuffer = pkgs.vimPlugins.cmp-buffer.overrideAttrs (old: {
@@ -167,7 +121,7 @@ let
 in
 {
   imports = [ wlib.wrapperModules.neovim ];
-  package = neovim;
+  package = pkgs.neovim-unwrapped;
 
   # Use the queries shipped with the Helix wrapper, including when started with
   # `-u NONE`, as the headless motion harnesses do.

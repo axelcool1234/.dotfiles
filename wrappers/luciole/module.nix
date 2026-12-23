@@ -1,23 +1,25 @@
 {
   config,
-  inputs,
   lib,
   pkgs,
-  system,
   wlib,
   ...
 }:
+let
+  toml = pkgs.formats.toml { };
+  rawConfig = toml.generate "luciole-config.toml" config.settings;
+in
 {
   imports = [ wlib.modules.default ];
 
   options.settings = lib.mkOption {
-    inherit (pkgs.formats.toml { }) type;
+    inherit (toml) type;
     default = { };
     description = "Luciole settings for the validated base config.toml.";
   };
 
   config = {
-    package = lib.mkDefault inputs.luciole.packages.${system}.default;
+    package = lib.mkDefault pkgs.luciole;
 
     # Send both D-Bus activation services through the same wrapper as the CLI.
     filesToPatch = [
@@ -26,10 +28,10 @@
     ];
 
     passthru = (config.package.passthru or { }) // {
-      generatedConfig = import "${inputs.luciole}/nix/config_file.nix" {
-        inherit pkgs;
-        inherit (config) package settings;
-      };
+      generatedConfig = pkgs.runCommand "luciole-config.toml" { } ''
+        ${lib.getExe config.package} config validate ${rawConfig}
+        cp ${rawConfig} "$out"
+      '';
     };
   };
 }

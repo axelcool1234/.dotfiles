@@ -22,9 +22,6 @@ in
   imports = [ ./module.nix ];
 
   config = {
-    # Use the same Nushell version to generate, parse, and load the completions.
-    package = inputs.nushell-nixpkgs.legacyPackages.${system}.nushell;
-
     # Curate the tools used in this setup. Cargo's completion spec is available
     # without pulling a Rust toolchain into the build.
     completionPackages = {
@@ -261,7 +258,7 @@ in
           let directory = mktemp --directory --tmpdir nu-zellij-edit.XXXXXX
           let command_file = $directory | path join command.nu
           let history_file = $directory | path join scrollback.dump
-          let zellij = '${lib.getExe (import ../zellij/package.nix inputs.nushell-nixpkgs.legacyPackages.${system})}'
+          let zellij = '${lib.getExe (import ../zellij/package.nix pkgs)}'
           let editor = $env.EDITOR? | default 'nvim'
 
           let edited = try {
