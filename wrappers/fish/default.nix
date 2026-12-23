@@ -1,10 +1,12 @@
 {
+  config,
   hostVars,
   inputs,
   lib,
   pkgs,
   selfPkgs,
   system,
+  wlib,
   ...
 }:
 let
@@ -16,7 +18,7 @@ let
   kittyScrollbackEditCommand = "${pkgs.vimPlugins.kitty-scrollback-nvim}/scripts/edit_command_line.sh";
 in
 {
-  imports = [ ./module.nix ];
+  imports = [ wlib.wrapperModules.fish ];
 
   config = {
     runtimePkgs = [
@@ -26,7 +28,10 @@ in
       pkgs.zoxide
     ];
 
-    shellInit = ''
+    # Keep loading the normal system and user Fish configuration.
+    flags."--no-config" = false;
+
+    configFile.content = ''
       ${lib.getExe pkgs.zoxide} init fish | source
       ${lib.getExe pkgs.direnv} hook fish | source
       ${lib.getExe pkgs.fzf} --fish | source
@@ -68,13 +73,14 @@ in
       end
     '';
 
-    passthru.persist = {
-      homeDirectories = [
-        ".local/share/fish"
-      ];
-      homeFiles = [ ];
+    passthru = {
+      generatedConfig = config.constructFiles.generatedConfig.outPath;
+      persist = {
+        homeDirectories = [
+          ".local/share/fish"
+        ];
+        homeFiles = [ ];
+      };
     };
-
   };
-
 }

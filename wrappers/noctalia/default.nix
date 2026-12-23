@@ -1,10 +1,12 @@
 {
+  config,
   hostVars,
   inputs,
   lib,
   pkgs,
   selfPkgs,
   system,
+  wlib,
   ...
 }:
 let
@@ -177,10 +179,13 @@ let
 
 in
 {
-  imports = [ ./module.nix ];
+  imports = [ wlib.wrapperModules.noctalia ];
 
   config = {
     package = inputs.noctalia.packages.${system}.default;
+
+    # Noctalia lists every palette file in the UI, even an empty one.
+    constructFiles.colors.builder = lib.mkIf (config.colors == { }) ":";
 
     # Terminal=true desktop entries should use the configured wrapped terminal,
     # not whichever unwrapped emulator happens to appear first on PATH.
