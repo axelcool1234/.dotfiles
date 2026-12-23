@@ -10,7 +10,7 @@
 let
   enableKittyScrollbackCommandEdit = hostVars.editor == "neovim";
   kittyScrollbackKitten = "${pkgs.vimPlugins.kitty-scrollback-nvim}/python/kitty_scrollback_nvim.py";
-  nixIndex = inputs.nix-index-database.packages.${system}.nix-index-with-db;
+  nixIndex = inputs.nix-index-database.packages.${system}.nix-index-with-small-db;
 
   # The vendor autoload file from zoxide's package supplies Tab completions.
   # This generated init script supplies the z and zi commands and tracking hook.
